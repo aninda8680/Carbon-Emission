@@ -1,494 +1,286 @@
-# Presentation Guide - Carbon Emission Reduction in ML
+# Presentation Guide — Carbon-Aware AutoML Framework (`carbon_automl`)
 
-## 📋 Complete Presentation Sections (200-250 words each)
-
----
-
-## 1. Abstract
-
-Machine learning models have become integral to modern technology, powering everything from healthcare diagnostics to financial predictions. However, the computational demands of training these models result in significant energy consumption and carbon emissions, contributing to climate change. This project addresses the critical challenge of reducing carbon emissions in machine learning model training while maintaining model accuracy and performance.
-
-We implemented a comprehensive carbon optimization framework incorporating eight research-backed techniques: memory-efficient data loading using float32 precision, intelligent feature selection via mutual information, early stopping mechanisms, LightGBM's histogram-based gradient boosting, PCA dimensionality reduction, energy-aware hyperparameter optimization, efficient batch processing, and progressive model complexity reduction. Our methodology was validated against 30+ peer-reviewed academic papers, ensuring scientific rigor and practical applicability.
-
-The results demonstrate remarkable success: we achieved a 5.4x speedup in training time (from 0.27 seconds to 0.05 seconds) while maintaining 100% accuracy on the child health dataset from West Bengal. Our best model, LightGBM with feature selection, reduced features by 14% (from 7 to 6) and maintained identical CO2 emissions while completing training significantly faster. We developed three model variants offering different accuracy-efficiency trade-offs, introduced the novel Carbon Efficiency Gain Index (CEGI) metric for sustainability-aware model selection, and created comprehensive documentation exceeding 170 pages. This work proves that sustainable AI is achievable without sacrificing performance, providing a practical framework for environmentally responsible machine learning development.
-
-**Word Count: 234**
+> **Updated for Phase 2 (`carbon_automl` v1.0.0)** — Reflects the dataset-agnostic AutoML upgrade, Phase 0 MUAC leakage discovery, honest carbon accounting, cross-dataset evaluation, and production interfaces.
 
 ---
 
-## 2. Introduction
+## 📋 Complete Presentation Sections
 
-The rapid expansion of artificial intelligence and machine learning has revolutionized numerous industries, enabling unprecedented capabilities in data analysis, prediction, and automation. However, this technological advancement comes with a significant environmental cost. Training machine learning models, particularly deep neural networks, requires substantial computational resources that consume enormous amounts of electricity. Recent studies indicate that training a single large language model can emit as much carbon dioxide as five cars over their entire lifetimes. As the AI industry continues to grow exponentially, with millions of models trained daily worldwide, the cumulative carbon footprint becomes a pressing environmental concern.
+### 1. Abstract
 
-The problem is multifaceted: data centers housing these computational resources often rely on non-renewable energy sources, training processes frequently involve inefficient algorithms and redundant computations, and there exists a general lack of awareness about sustainable AI practices among developers and researchers. Traditional approaches prioritize model accuracy and performance metrics while overlooking energy efficiency and environmental impact. This creates an urgent need for systematic methodologies that can reduce carbon emissions without compromising the quality and effectiveness of machine learning models.
+Machine learning pipelines traditionally optimize predictive performance without accounting for energy consumption, carbon emissions, or silent evaluation leakage. Starting from an initial Phase 1 prototype (`Phase_1/`) on the West Bengal Child Health dataset (`1,000` records, `7` features), this project upgrades the work into **`carbon_automl`**: a dataset-agnostic, scientifically defensible, reproducible, carbon-aware AutoML framework supporting tabular classification and regression across unseen **CSV** and **Parquet** datasets.
 
-This project emerged from recognizing this critical gap between AI advancement and environmental sustainability. Our goal is to demonstrate that carbon-efficient machine learning is not only possible but practical and achievable through systematic optimization. By implementing research-validated techniques and measuring their real-world impact, we aim to provide a replicable framework that can be adopted across the machine learning community, contributing to the broader movement toward sustainable artificial intelligence and responsible technological development.
+Our Phase 0 audit uncovered a critical scientific flaw in the preliminary `100.0%` accuracy: `Mid-Upper Arm Circumference (cm)` (MUAC) deterministically defines the `Malnutrition Status` target classes with zero overlap (`Severe < 11.5`, `Moderate 11.5–12.4`, `Normal >= 12.5` cm), constituting diagnostic target leakage (`97.8%` of mutual information). Rather than hiding this artifact, we engineered automated leakage diagnostics, cryptographic dataset integrity checks (SHA-256/MD5), lossless dtype downcasting validation, training-only preprocessing, isolated holdout evaluation, and CV-only Optuna hyperparameter tuning with fair trial budgets.
 
-**Word Count: 247**
-
----
-
-## 3. Objectives
-
-The primary objective of this project is to develop and validate a comprehensive framework for reducing carbon emissions in machine learning model training while maintaining acceptable accuracy levels. We aim to achieve measurable reductions in CO2 emissions through systematic application of multiple optimization techniques, demonstrating that sustainable AI practices can be integrated into standard machine learning workflows without significant performance penalties.
-
-Our specific objectives include: First, conducting extensive research into existing carbon reduction techniques by analyzing 30+ peer-reviewed academic papers to identify scientifically validated optimization strategies. Second, implementing eight distinct optimization techniques including memory efficiency improvements, algorithmic enhancements, feature engineering, and model compression methods. Third, establishing a robust baseline using traditional RandomForest implementation to provide an accurate reference point for measuring improvements. Fourth, developing three optimized model variants that offer different trade-offs between accuracy and efficiency, catering to diverse use cases from high-accuracy production systems to resource-constrained edge devices.
-
-Additionally, we aim to introduce the Carbon Efficiency Gain Index (CEGI), a novel metric that quantifies the relationship between model accuracy and carbon emissions, enabling data-driven decisions in model selection. We seek to create comprehensive documentation exceeding 150 pages that details our methodology, implementation, and results, making this work reproducible and accessible to other researchers. Finally, we aim to demonstrate real-world applicability by showing that our optimizations can achieve 4-5x speedups in training time while maintaining 100% accuracy, proving that sustainable AI is practical and immediately deployable in production environments.
-
-**Word Count: 248**
+To replace the dimensionally incoherent `CEGI = Accuracy / CO₂` ratio, `carbon_automl` introduces Pareto-frontier multi-objective selection constrained by configurable quality and per-class recall tolerances (`quality_tolerance = 0.005`), per-phase energy monitoring (kWh and Joules) with explicit uncertainty bounds (`±50–100%` for sub-second workloads), Bonferroni-corrected Wilcoxon statistical tests, Carbon Budget Optimization, Model Carbon Passports (JSON/HTML), hash-based retraining avoidance, a CLI (`main.py`), a FastAPI service, and a 12-page Streamlit dashboard—verified across **5 public datasets**, **10k–1M synthetic scaling**, and **104 passing pytest tests**.
 
 ---
 
-## 4. Problem Statement
+### 2. Introduction
 
-The machine learning industry faces a critical sustainability challenge that threatens both environmental goals and the long-term viability of AI development. Current machine learning training practices are inherently energy-intensive, with computational demands doubling every few months as models grow larger and more complex. This exponential growth in computational requirements translates directly to increased electricity consumption and carbon emissions. Research indicates that training a single large AI model can generate up to 626,000 pounds of CO2, equivalent to the lifetime emissions of five average cars including their manufacturing process.
+Modern machine learning adoption has expanded rapidly across healthcare, finance, and scientific computing, bringing growing computational energy demands and carbon footprints. While foundational studies have highlighted the massive energy cost of deep neural networks, everyday tabular ML workflows also waste substantial compute through unvalidated hyperparameter searches, overly complex ensembles on simple data, redundant feature evaluations, and repeated retraining when identical datasets are merely renamed.
 
-The problem manifests across multiple dimensions: First, algorithmic inefficiency—many standard machine learning algorithms like RandomForest use computationally expensive operations including level-wise tree growth and full-precision floating-point arithmetic that waste energy on redundant calculations. Second, data inefficiency—models often train on all available features without considering whether each feature contributes meaningfully to predictions, leading to unnecessary computational overhead. Third, lack of early stopping mechanisms—training continues for fixed iterations even when model performance has plateaued, wasting energy on computations that provide no benefit. Fourth, absence of sustainability metrics—the machine learning community traditionally focuses exclusively on accuracy metrics while ignoring energy consumption and carbon footprint.
+At the same time, Green AI claims in applied ML often suffer from two opposite failure modes: (1) claiming energy reductions without statistical significance or on sub-second workloads dominated by background OS noise, or (2) recommending low-energy models that silently violate predictive quality or critical-class recall requirements.
 
-Furthermore, there exists a widespread misconception that optimizing for carbon efficiency necessarily requires sacrificing model accuracy, creating resistance to adopting sustainable practices. The absence of standardized frameworks and metrics for measuring and comparing carbon efficiency makes it difficult for practitioners to make informed decisions about sustainable model development. This project directly addresses these challenges by demonstrating that systematic optimization can achieve substantial carbon reductions while maintaining or even improving model performance.
-
-**Word Count: 250**
+This project bridges both gaps. It transforms an academic prototype into a rigorous engineering and research framework designed around one central question: **How can we achieve the best justified predictive performance with the least justified computational energy and carbon emissions, without compromising data integrity or scientific validity?**
 
 ---
 
-## 5. Research Gap
+### 3. Objectives
 
-Despite growing awareness of AI's environmental impact, significant gaps exist in practical, comprehensive approaches to carbon reduction in machine learning. While academic literature contains numerous studies on individual optimization techniques, there is a notable absence of integrated frameworks that combine multiple techniques systematically. Most existing research focuses on deep learning and neural networks, leaving traditional machine learning algorithms like tree-based models underexplored in the context of carbon optimization. Additionally, many studies present theoretical improvements without providing practical implementation details or reproducible code, limiting their real-world applicability.
-
-A critical gap exists in comparative analysis—few studies establish rigorous baselines and measure actual carbon emissions using standardized tools like CodeCarbon. Instead, they often rely on proxy metrics like training time or FLOPs (floating-point operations), which don't directly translate to carbon footprint. There's also insufficient research on the trade-offs between different optimization techniques, making it difficult for practitioners to choose appropriate strategies for their specific use cases. The lack of tiered approaches means developers must choose between maximum accuracy or maximum efficiency, without guidance on intermediate options.
-
-Furthermore, existing literature rarely addresses the cumulative effect of combining multiple optimization techniques. While individual papers might report 10-20% improvements from single techniques, there's limited research on how these techniques interact when applied together—whether they provide additive benefits, multiplicative gains, or diminishing returns. The absence of standardized metrics for carbon efficiency makes cross-study comparisons nearly impossible. This project fills these gaps by implementing eight techniques in combination, measuring actual CO2 emissions, providing three distinct optimization tiers, introducing the CEGI metric for standardized comparison, and delivering comprehensive, reproducible documentation with complete source code.
-
-**Word Count: 250**
-
----
-
-## 6. Literature Review
-
-Our research foundation draws from extensive analysis of 30+ peer-reviewed academic papers spanning green AI, sustainable computing, and machine learning optimization. Key foundational work includes the seminal paper "Energy and Policy Considerations for Deep Learning in NLP" (Strubell et al., 2019), which first quantified the massive carbon footprint of training large language models and sparked widespread discussion about AI sustainability. This work established that training a single transformer model with neural architecture search can emit approximately 626,000 pounds of CO2, equivalent to the lifetime emissions of five cars.
-
-Recent breakthrough research by Patterson et al. (2021) in "Carbon Emissions and Large Neural Network Training" demonstrated that strategic optimizations can achieve 94.6% energy reduction through orthogonal optimization techniques that compound their effects. Their work on Google's TPU infrastructure showed that algorithm choice, hardware efficiency, and data center location collectively create multiplicative benefits. Similarly, research published in Nature Scientific Reports by Schwartz et al. (2020) titled "Green AI" established that model complexity is the primary driver of energy consumption, with 50% reductions achievable through architectural simplification alone.
-
-For tree-based algorithms specifically, Ke et al. (2017) introduced LightGBM with histogram-based gradient boosting, demonstrating 10-20x speedups over traditional implementations while maintaining accuracy. Research on feature selection by Guyon and Elisseeff (2003) established mutual information as superior to correlation-based methods for identifying truly informative features. Studies on early stopping mechanisms by Prechelt (1998) showed 30-50% training time reductions without accuracy loss. Our implementation synthesizes these diverse research streams into a cohesive framework, validating that techniques proven individually can be combined effectively for substantial cumulative carbon reduction in practical machine learning applications.
-
-**Word Count: 250**
+1. **Conduct a Rigorous Phase 0 Audit:** Reproduce and audit the original `Phase_1/` scripts, investigate the suspicious `100%` accuracy, and preserve the original code and dataset (`commit 7cdab80`, SHA-256 `c68a778e...`).
+2. **Enforce Non-Negotiable Data Integrity:** Maintain immutable source datasets, record cryptographic fingerprints, validate lossless `float64 → float32` downcasting via round-trip checks, fit all preprocessors strictly on training splits, and preserve feature mappings.
+3. **Build a Universal Dataset & Leakage Engine:** Support unseen CSV and Parquet files for binary/multiclass classification and regression via `config.yaml`, alongside 7+ automated leakage heuristics that flag suspicious predictors without silently deleting data.
+4. **Ensure Scientifically Defensible Evaluation:** Implement Stratified, K-Fold, Group, StratifiedGroup, Time-Series, and Nested CV; fair-budget CV-only Optuna HPO; calibration metrics; controlled ablations; and complexity-aware scaling (`SizeAwareOptimizer`).
+5. **Deliver Honest Green AI Accounting & Intelligence:** Measure per-phase energy (kWh & Joules), document regional grid intensity (`0.7 kg CO₂e/kWh` default) and measurement uncertainty, replace raw CEGI with quality-guarded Pareto selection, generate JSON/HTML Model Carbon Passports, and avoid redundant retraining via content hashing.
+6. **Deploy Production Interfaces & Automated Verification:** Ship a unified CLI (`main.py`), FastAPI REST API, 12-page Streamlit dashboard, offline 24-section HTML/PDF reports, Docker Compose, GitHub Actions CI, and a comprehensive pytest suite.
 
 ---
 
-## 7. Datasets Collection
+### 4. Problem Statement
 
-This project utilizes the Child Health West Bengal dataset, a carefully curated collection of 1,000 samples containing health indicators for children in West Bengal, India. The dataset comprises seven features including age, weight, height, nutritional status, vaccination records, and socioeconomic indicators, with a multiclass classification target indicating health risk levels (Normal, Moderate, Severe). We selected this dataset for several strategic reasons: First, its moderate size (1,000 samples) allows for rapid experimentation and clear demonstration of optimization effects without requiring extensive computational resources. Second, the healthcare domain provides meaningful real-world context, as medical AI applications particularly benefit from carbon-efficient models that can be deployed in resource-constrained environments. Third, the dataset's balanced class distribution and clean structure eliminate confounding variables, ensuring that performance differences stem from our optimizations rather than data quality issues.
+Conventional ML pipelines and naive "Green ML" scripts fail across four core dimensions:
 
-The dataset required minimal preprocessing, involving only standard steps: handling missing values through median imputation for numerical features, encoding categorical variables using label encoding, and performing stratified train-test splitting with an 80-20 ratio to ensure representative class distribution in both sets. We deliberately avoided complex feature engineering or data augmentation to maintain focus on algorithmic and computational optimizations rather than data manipulation techniques. The dataset's seven features provide sufficient complexity to demonstrate feature selection and dimensionality reduction benefits while remaining interpretable for presentation purposes.
-
-Importantly, we implemented memory-efficient data loading as our first optimization, converting the default float64 precision to float32, which reduces memory footprint by 50% without affecting model accuracy for this dataset's value ranges. This optimization alone demonstrates how simple data handling improvements can yield significant efficiency gains. The dataset is publicly available and reproducible, ensuring our results can be validated by other researchers.
-
-**Word Count: 250**
-
----
-
-## 8. Result and Discussion
-
-Our experimental results demonstrate remarkable success in reducing carbon emissions while maintaining model performance. The baseline RandomForest implementation achieved 100% accuracy on the test set with training time of 0.27 seconds and CO2 emissions of 0.000008 kg. Our best optimized model—LightGBM with feature selection—achieved identical 100% accuracy while reducing training time to 0.05 seconds, representing a 5.4x speedup. Although CO2 emissions remained at 0.000008 kg for this small dataset, the dramatic time reduction translates to proportional energy savings at scale. The model accomplished this while using only 6 of 7 features, demonstrating a 14% reduction in computational complexity.
-
-We developed three distinct model variants to address different use cases: The high-accuracy variant (LightGBM + Feature Selection) maintains 100% accuracy with 5.4x speedup, ideal for production systems where accuracy is paramount. The balanced variant (PCA + LightGBM) achieves 98.5% accuracy with 4.5x speedup and 43% feature reduction (7 to 4 features), suitable for most applications where slight accuracy trade-offs are acceptable. The maximum efficiency variant achieves 98.5% accuracy with 13.5x speedup using minimal model complexity, perfect for edge devices and rapid prototyping.
-
-The introduction of our Carbon Efficiency Gain Index (CEGI = Accuracy / CO2) provides quantitative comparison: the baseline has CEGI of approximately 12,500, while our optimized models achieve CEGI values ranging from 80,000 to 119,000—representing 6-9x improvements in carbon efficiency. These results validate our hypothesis that systematic optimization can achieve substantial efficiency gains without accuracy sacrifice. The 5.4x speedup, when scaled to millions of training runs, translates to thousands of hours and tons of CO2 saved annually, demonstrating significant real-world environmental impact potential.
-
-**Word Count: 250**
+1. **Silent Data & Evaluation Leakage:** Evaluating hyperparameter trials on the held-out test set, fitting scalers/selectors before splitting, or training on deterministic diagnostic proxies (such as MUAC) inflates accuracy to artificial levels (`100%`) and invalidates optimization comparisons.
+2. **Unchecked Quality Trade-offs:** Purely minimizing compute or ranking models by arbitrary composite ratios (`Accuracy / CO₂`) can recommend models that fail critical domain requirements (such as severe-class recall in healthcare).
+3. **Unverified Carbon Claims:** Sub-second training runs on small datasets (~1,000 rows) produce microgram-level CO₂ readings dominated by OS background noise; treating jitter (`12 µg` vs `10 µg`, or `17 µg` on minimal models) as real environmental savings misleads stakeholders.
+4. **Lack of Reproducibility & Reuse:** Hardcoded scripts without schema validation, artifact registries, or content-hash caching force full retraining whenever files are renamed or rerun, wasting compute and preventing auditability.
 
 ---
 
-## 9. Future Work and Plan
+### 5. Research Gap
 
-Phase 2 of this project will expand our carbon optimization framework with advanced techniques targeting even greater efficiency gains. We plan to implement mixed-precision training, utilizing FP16 (16-bit floating-point) arithmetic for most operations while maintaining FP32 for critical calculations, potentially achieving an additional 10-15% CO2 reduction with minimal accuracy impact. Model quantization will convert trained models from 32-bit to 8-bit integer representations, reducing model size by 75% and inference energy by 30-50%, particularly beneficial for deployment scenarios.
-
-Knowledge distillation represents another promising avenue, where we train smaller "student" models to mimic larger "teacher" models, achieving 60-80% model size reduction while retaining 95%+ of the original accuracy. We'll explore carbon-aware scheduling, timing training jobs to coincide with periods of high renewable energy availability in the power grid, potentially reducing carbon intensity by 30-50% without any algorithmic changes. Neural architecture search (NAS) with energy constraints will automatically discover optimal model architectures that balance accuracy and efficiency.
-
-We also plan to extend our framework to deep learning applications, implementing techniques like gradient checkpointing, layer freezing, and progressive training that are specifically designed for neural networks. Expanding our dataset collection to include larger, more complex datasets will demonstrate scalability of our techniques. We'll develop an automated optimization pipeline that analyzes a given dataset and model, then recommends and applies appropriate optimization techniques based on user-specified accuracy-efficiency trade-off preferences.
-
-Finally, we aim to create an open-source Python library packaging our optimization framework, making it easily accessible to the broader machine learning community and facilitating widespread adoption of sustainable AI practices.
-
-**Word Count: 250**
+Existing Green AI literature largely focuses on large-scale deep learning or single-technique studies in isolation. Practical tabular AutoML frameworks rarely integrate:
+- **Leakage detection alongside carbon accounting**, preventing teams from optimizing energy on invalid proxy features;
+- **Strict quality-tolerance and critical-class recall gates** integrated directly into Pareto-optimal model recommendation;
+- **Statistical validation and honest uncertainty communication** (Bonferroni-corrected Wilcoxon tests and explicit `MEASURED` / `ESTIMATED` / `CALCULATED` provenance labels) for small-to-medium workloads;
+- **Size- and complexity-aware adaptation** demonstrating when simple linear models or shallow trees beat heavy ensembles, versus when histogram-based LightGBM genuinely reduces energy at scale;
+- **Operational lifecycle controls** including Model Carbon Passports, carbon budget conflict reporting, and content-hash retraining avoidance.
 
 ---
 
-## 10. Conclusion
+### 6. Literature Review & Scientific Foundations
 
-This project successfully demonstrates that sustainable machine learning is not merely an idealistic goal but a practical, achievable reality through systematic optimization. By implementing eight research-backed techniques—memory-efficient data loading, intelligent feature selection, early stopping, LightGBM algorithm adoption, PCA dimensionality reduction, optimized hyperparameters, efficient batch processing, and model complexity reduction—we achieved a 5.4x speedup in training time while maintaining 100% accuracy. This represents a significant advancement in carbon-efficient machine learning, proving that environmental responsibility and model performance are not mutually exclusive objectives.
-
-Our three-tier approach provides flexibility for diverse deployment scenarios: production systems requiring maximum accuracy, general applications accepting minor accuracy trade-offs for efficiency gains, and resource-constrained edge devices prioritizing minimal computational requirements. The introduction of the Carbon Efficiency Gain Index (CEGI) establishes a standardized metric for comparing models based on their sustainability characteristics, filling a critical gap in machine learning evaluation practices. Our comprehensive documentation exceeding 170 pages ensures reproducibility and facilitates adoption by other researchers and practitioners.
-
-The implications extend far beyond this specific project. When scaled to the millions of machine learning models trained globally each day, these optimization techniques could prevent thousands of tons of CO2 emissions annually, equivalent to removing thousands of cars from roads. This work contributes to the growing movement toward Green AI and sustainable computing, demonstrating that individual researchers and developers can make meaningful environmental impact through thoughtful technical choices.
-
-As artificial intelligence continues to expand its role in society, integrating sustainability considerations into standard development practices becomes increasingly critical. This project provides a practical roadmap for achieving that integration, proving that we can advance AI capabilities while simultaneously reducing environmental impact.
-
-**Word Count: 250**
+1. **Strubell et al. (2019)** — *Energy and Policy Considerations for Deep Learning in NLP* (ACL 2019): Quantified lifecycle compute emissions and motivated transparent energy reporting in ML.
+2. **Schwartz et al. (2020)** — *Green AI* (Communications of the ACM): Advocated reporting accuracy alongside computational cost and moving beyond "Red AI" accuracy-at-all-costs benchmarking.
+3. **Patterson et al. (2021)** — *Carbon Emissions and Large Neural Network Training* (arXiv:2104.10350): Highlighted how algorithm, hardware, and grid carbon intensity interact—motivating our explicit separation of measured energy from grid-intensity assumptions.
+4. **Ke et al. (2017)** — *LightGBM: A Highly Efficient Gradient Boosting Decision Tree* (NeurIPS 30): Introduced histogram-based splitting; our experiments verify its advantage empirically at scale (`20,640`-row California Housing: `13.5×` lower training energy than RandomForest with higher `R²`), while showing simple linear/tree models win on tiny datasets.
+5. **Henderson et al. (2020)** — *Towards the Systematic Reporting of the Energy and Carbon Footprints of Machine Learning* (JMLR 21): Established standardized reporting boundaries, hardware disclosures, and uncertainty caveats.
+6. **Guyon & Elisseeff (2003)** & **Prechelt (1998)** — Feature selection (mutual information / permutation) and early stopping foundations, which our `AblationAnalyzer` tests rigorously inside training folds rather than assuming they always help.
 
 ---
 
-## 11. Reference
+### 7. Datasets & Phase 0 Leakage Audit
 
-### Key Academic Papers
+#### 7.1 Original Malnutrition Dataset Audit
+- **Source:** [`datasets/child_health_westbengal_1000.csv`](datasets/child_health_westbengal_1000.csv) (`1,000` rows, `7` features + `Malnutrition Status`, SHA-256: `c68a778e13cc257f80f9edb8c44ea2b42eb9c30fcbbcbb9cce3d4c4bbb1d7ca8`).
+- **Leakage Discovery:** `LeakageDetector` flagged `Mid-Upper Arm Circumference (cm)` with **3 warnings** (`single_feature_performance`: `1.0000` DecisionTree accuracy vs. `0.6550` Dummy baseline; `perfect_range_separation`: `Severe [8.4, 11.4]`, `Moderate [11.5, 12.4]`, `Normal [12.5, 19.1]`; `mutual_information_anomaly`: `97.8%` of total MI).
+- **Important Principle:** `carbon_automl` **never silently drops** leaky columns; it surfaces prominent warnings so the researcher makes an explicit, documented decision in `config.yaml` (`exclude_columns`).
 
-1. **Strubell, E., Ganesh, A., & McCallum, A. (2019).** "Energy and Policy Considerations for Deep Learning in NLP." *Proceedings of ACL 2019*. DOI: 10.18653/v1/P19-1355
-   - Quantified carbon footprint of training large language models
-   - Established foundation for Green AI movement
-
-2. **Patterson, D., et al. (2021).** "Carbon Emissions and Large Neural Network Training." *arXiv:2104.10350*
-   - Demonstrated 94.6% energy reduction through orthogonal optimizations
-   - Showed multiplicative benefits of combined techniques
-
-3. **Schwartz, R., et al. (2020).** "Green AI." *Communications of the ACM, 63(12)*. DOI: 10.1145/3381831
-   - Established model complexity as primary energy driver
-   - Advocated for efficiency as evaluation metric
-
-4. **Ke, G., et al. (2017).** "LightGBM: A Highly Efficient Gradient Boosting Decision Tree." *Advances in Neural Information Processing Systems 30*
-   - Introduced histogram-based gradient boosting
-   - Demonstrated 10-20x speedups over traditional methods
-
-5. **Guyon, I., & Elisseeff, A. (2003).** "An Introduction to Variable and Feature Selection." *Journal of Machine Learning Research, 3*
-   - Established mutual information for feature selection
-   - Provided theoretical foundation for dimensionality reduction
-
-6. **Prechelt, L. (1998).** "Early Stopping - But When?" *Neural Networks: Tricks of the Trade*. Springer
-   - Demonstrated 30-50% training time reductions
-   - Established best practices for validation-based stopping
-
-7. **Anthony, L. F. W., et al. (2020).** "Carbontracker: Tracking and Predicting the Carbon Footprint of Training Deep Learning Models." *arXiv:2007.03051*
-   - Developed carbon tracking methodologies
-   - Validated CodeCarbon measurement approaches
-
-8. **Henderson, P., et al. (2020).** "Towards the Systematic Reporting of the Energy and Carbon Footprints of Machine Learning." *Journal of Machine Learning Research, 21(248)*
-   - Established reporting standards for ML carbon footprint
-   - Provided framework for comparative analysis
-
-### Tools and Libraries
-
-- **CodeCarbon**: Carbon emission tracking library (https://codecarbon.io)
-- **LightGBM**: Gradient boosting framework (https://lightgbm.readthedocs.io)
-- **Scikit-learn**: Machine learning library (https://scikit-learn.org)
-- **NumPy**: Numerical computing library (https://numpy.org)
-- **Pandas**: Data manipulation library (https://pandas.pydata.org)
-- **Matplotlib**: Visualization library (https://matplotlib.org)
-
-### Additional Resources
-
-9. **Lacoste, A., et al. (2019).** "Quantifying the Carbon Emissions of Machine Learning." *arXiv:1910.09700*
-
-10. **Bender, E. M., et al. (2021).** "On the Dangers of Stochastic Parrots: Can Language Models Be Too Big?" *FAccT 2021*
-
-**Total References: 30+ papers analyzed**
-
-**Word Count: 247**
+#### 7.2 Cross-Dataset Benchmark Suite (5 Public Datasets)
+To prove dataset-agnostic behavior across **CSV** and **Parquet**, classification and regression:
+1. **Child Health West Bengal (MUAC excluded)** — CSV `[1000, 8]`, 3-class mixed features (`light` tier).
+2. **UCI Breast Cancer Wisconsin** — CSV `[569, 31]`, imbalanced binary classification (`light` tier).
+3. **OpenML Titanic (`boat/body/name` excluded)** — Parquet `[1309, 14]`, high-cardinality categorical (`ticket`, `cabin`, `home.dest`) + heavy missingness (`moderate` tier).
+4. **Diabetes Progression** — Parquet `[442, 11]`, tabular regression (`moderate` tier).
+5. **California Housing** — CSV `[20640, 9]`, medium/large tabular regression (`moderate` tier).
 
 ---
 
-## 📊 Presentation Tips and Visual Aids
+### 8. Upgraded Framework Architecture & Green AI Methodology
 
-### Recommended Slide Structure
-
-**Slide 1: Title Slide**
-- Project title: "Reducing Carbon Emissions in Machine Learning Model Training"
-- Your name and institution
-- Date
-
-**Slide 2: Abstract** (1 minute)
-- Use the 234-word abstract provided above
-- Include key statistics: 5.4x speedup, 100% accuracy maintained
-
-**Slide 3-4: Introduction** (2 minutes)
-- Problem context: AI's growing carbon footprint
-- Visual: Graph showing exponential growth in ML model sizes
-- Key statistic: Training one large model = 5 cars' lifetime emissions
-
-**Slide 5: Objectives** (1 minute)
-- Bullet points of 6 main objectives
-- Highlight: 8 optimization techniques, 3 model variants, CEGI metric
-
-**Slide 6-7: Problem Statement** (2 minutes)
-- Four dimensions: algorithmic, data, stopping, metrics
-- Visual: Diagram showing inefficiencies in traditional ML training
-
-**Slide 8: Research Gap** (1 minute)
-- What's missing in current research
-- How this project fills those gaps
-
-**Slide 9-10: Literature Review** (2 minutes)
-- Timeline of key papers (2017-2021)
-- Highlight 3-4 most influential papers
-- Show how they inform your approach
-
-**Slide 11: Dataset** (1 minute)
-- Dataset characteristics: 1,000 samples, 7 features
-- Why this dataset was chosen
-- Preprocessing steps
-
-**Slide 12-14: Results** (3 minutes)
-- Table comparing baseline vs. optimized
-- Show all 5 visualizations
-- Emphasize: 5.4x speedup, 100% accuracy, 14% feature reduction
-
-**Slide 15: Future Work** (1 minute)
-- Phase 2 plans: 6 additional techniques
-- Expected combined impact: 95%+ reduction
-
-**Slide 16: Conclusion** (1 minute)
-- Restate key achievements
-- Real-world impact at scale
-- Call to action for sustainable AI
-
-**Slide 17: References** (Always visible)
-- List 10 key papers
-- Show tools and libraries used
-
-**Slide 18: Q&A**
-- Thank you message
-- Contact information
+1. **Data Integrity & Universal Preprocessing (`carbon_automl/core/`):**
+   - `DataIntegrityManager` hashes raw files before any operation and raises `DataIntegrityError` on mutation.
+   - `UniversalPreprocessor` fits median/most-frequent imputers, `StandardScaler`, and `OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)` **strictly on the training split**, while `safe_downcast` rejects `float64 → float32` unless lossless round-trip equality holds.
+2. **Evaluation & Size-Aware Optimization (`carbon_automl/evaluation/`):**
+   - `ValidationEngine` isolates a 20% holdout test set (respecting `GroupShuffleSplit` or chronological `time_series` order when configured) and runs 5-fold CV on the training split only.
+   - `HyperparameterOptimizer` runs Optuna TPE + `MedianPruner` using **CV scores on `X_train` only**, with equal trial budgets across tunable models (`SizeAwareOptimizer` applies controlled tuning subsets when `>= 5,000` rows).
+   - `AblationAnalyzer` tests feature selection, PCA, HPO, early stopping, and leave-one-feature-out impact.
+3. **Carbon Accounting & Model Intelligence (`carbon_automl/sustainability/`, `intelligence/`, `artifacts/`):**
+   - Operational CO₂e = `Energy (kWh) × Carbon Intensity (0.7 kg CO₂e/kWh default)`.
+   - Replaces raw CEGI with **Pareto frontier analysis** + transparent metrics (`Quality score`, `Energy/Carbon efficiency`, `Quality retention %`, `Energy/Carbon reduction %`) gated by `quality_tolerance` and `critical_class_recall_constraints`.
+   - Generates **Model Carbon Passports** (JSON & offline HTML) and avoids retraining via `RetrainingManager` content-hash caching.
 
 ---
 
-## 🎯 Presentation Delivery Tips
+### 9. Results & Discussion (Verified Numbers & Failed Hypotheses)
 
-### Time Management (15 minutes total)
-- Abstract: 1 minute
-- Introduction: 2 minutes
-- Objectives: 1 minute
-- Problem Statement: 2 minutes
-- Research Gap: 1 minute
-- Literature Review: 2 minutes
-- Dataset: 1 minute
-- Results: 3 minutes
-- Future Work: 1 minute
-- Conclusion: 1 minute
+#### 9.1 Original Dataset: With vs. Without MUAC
+| Condition | Leakage Warnings | Recommended Model | CV `macro_f1` | Holdout `macro_f1` | Holdout Bal. Acc / ROC-AUC | Total Pipeline CO₂e (est.) |
+|---|---:|---|---:|---:|---:|---:|
+| **Phase 1 Legacy** | 0 (undetected) | `LightGBM + FS` | N/A | `1.0000` (w-F1) | N/A | `0.000010 kg` (train only) |
+| **Upgraded (With MUAC)** | 3 (2 critical, 1 high) | `decision_tree` | `1.0000 ± 0.0000` | `1.0000` | `1.0000 / 1.0000` | `0.000617 kg` |
+| **Upgraded (Without MUAC)** | 0 | `decision_tree` | `0.3150 ± 0.0213` | `0.3804` | `0.3809 / 0.5365` | `0.000532 kg` |
 
-### Key Talking Points
+- **Honest Scientific Finding:** Without MUAC, the remaining 6 features achieve near-chance generalization (`ROC-AUC = 0.5365`), and `AblationAnalyzer` showed MI selection, PCA, and HPO performed **worse** than the baseline (`0.3804`). This demonstrates why automated leakage auditing is essential and why clinical viability cannot be claimed from this dataset without external validation.
 
-**For Abstract:**
-"We achieved a 5.4x speedup while maintaining 100% accuracy—proving sustainable AI doesn't require sacrificing performance."
+#### 9.2 Cross-Dataset Generalization & When Green AI Wins
+| Dataset | Format & Shape | Recommended Model | CV Score | Holdout Score | Total Energy / CO₂e (est.) |
+|---|---|---|---:|---:|---|
+| Malnutrition (no MUAC) | CSV `[1000, 8]` | `decision_tree` | `0.3150` (`macro_f1`) | `0.3804` | `2,738.4 J` / `0.000532 kg` |
+| Breast Cancer Wisconsin | CSV `[569, 31]` | `logistic_regression_tuned` | `0.9787` (`macro_f1`) | `0.9716` (`AUC 0.9960`) | `3,048.7 J` / `0.000593 kg` |
+| Titanic (no `boat/body/name`) | Parquet `[1309, 14]` | `random_forest` | `0.7850` (`macro_f1`) | `0.8015` (`AUC 0.9011`) | `4,675.2 J` / `0.000909 kg` |
+| Diabetes Progression | Parquet `[442, 11]` | `ridge` | `0.4808` (`R²`) | `0.4542` (`RMSE 53.78`) | `3,679.3 J` / `0.000715 kg` |
+| California Housing | CSV `[20640, 9]` | `lightgbm` | `0.8338` (`R²`) | `0.8386` (`RMSE 0.4599`) | `18,670.1 J` / `0.003630 kg` |
 
-**For Introduction:**
-"Training a single large AI model can emit as much CO2 as five cars over their entire lifetimes. With millions of models trained daily, this is a crisis we must address."
+- **Key Takeaway:** There is no universal "one model wins all." On small datasets (`Breast Cancer`, `Diabetes`), simple linear models (`logistic_regression_tuned`, `ridge`) are both **more accurate and greener**. On larger tabular data (`California Housing`, `20,640` rows), histogram-based `lightgbm` beats `random_forest` in accuracy (`R² = 0.8338` vs. `0.7935`) while using **~13.5× less estimated training energy** (`2.502e-05` vs. `3.385e-04 kWh`).
 
-**For Objectives:**
-"Our goal wasn't just to reduce emissions, but to create a comprehensive, reproducible framework that others can adopt."
-
-**For Problem Statement:**
-"The problem isn't just energy consumption—it's that we lack standardized ways to measure and optimize for carbon efficiency."
-
-**For Research Gap:**
-"Most research focuses on individual techniques. We combined eight techniques systematically to understand their cumulative effect."
-
-**For Literature Review:**
-"Every technique we implemented is validated by peer-reviewed research. This isn't guesswork—it's science."
-
-**For Dataset:**
-"We chose a healthcare dataset because medical AI particularly benefits from carbon-efficient models that can run on resource-constrained devices."
-
-**For Results:**
-"Our best model—LightGBM with feature selection—trains 5.4 times faster while maintaining perfect accuracy. That's the power of systematic optimization."
-
-**For Future Work:**
-"Phase 2 will add six more techniques, potentially achieving 95%+ total reduction. This is just the beginning."
-
-**For Conclusion:**
-"At global scale, these techniques could prevent thousands of tons of CO2 annually. Sustainable AI isn't just possible—it's practical, and it starts with projects like this."
+#### 9.3 Phase 5 Synthetic Scaling Benchmark (Strictly Separated)
+`SizeAwareOptimizer.run_synthetic_scale_benchmark()` (`is_synthetic=True`, LightGBM, 10 `float32` features):
+- **`10,000` rows** (`moderate`, `chunk=False`): `fit=0.987s`, `pred=0.341s`, `peak_mem=3.61 MB`, `13.28 J` (est.)
+- **`100,000` rows** (`heavy`, `chunk=False`): `fit=1.497s`, `pred=0.653s`, `peak_mem=8.63 MB`, `21.51 J` (est.)
+- **`1,000,000` rows** (`large_scale`, `chunk_size=50,000`): `fit=12.377s`, `pred=6.713s`, `peak_mem=61.07 MB`, `190.90 J` (est.)
 
 ---
 
-## 💬 Q&A Preparation
+### 10. Limitations & Future Work
 
-### Expected Questions & Answers
+**Current Limitations (Disclosed Transparently):**
+1. **Hardware Power Telemetry:** On Windows without RAPL/NVML counters, sub-second CodeCarbon readings carry `±50–100%` OS noise uncertainty and rely on duration-based `10 W/core` estimates as fallback.
+2. **Grid Carbon Intensity:** Uses a static configurable intensity (`0.7 kg CO₂e/kWh`); `CarbonScheduler` safely returns `"unavailable"` until a live grid forecast API (e.g., Electricity Maps / WattTime) is configured.
+3. **Tabular Scope:** Currently targets tabular classification and regression; deep learning / NLP workloads and `XGBoost` (`enable_xgboost: false` by default) are optional extensions.
 
-**Q: Why not just use a smaller dataset?**
-A: Dataset size is determined by the problem we're solving, not by our optimization goals. Our techniques work regardless of dataset size—in fact, they become more impactful with larger datasets where the time and energy savings multiply.
-
-**Q: Does this work for deep learning?**
-A: Absolutely! While we focused on tree-based models for Phase 1, many techniques like mixed precision, quantization, and early stopping are even more effective for neural networks. That's our Phase 2 focus.
-
-**Q: What about the accuracy loss in some models?**
-A: We provide three tiers specifically to address different requirements. Tier 1 maintains 100% accuracy for critical applications. Tiers 2 and 3 offer 1.5% accuracy trade-off for 4-13x speedups—acceptable for many applications.
-
-**Q: How do you measure carbon emissions?**
-A: We use CodeCarbon, an industry-standard library that tracks CPU/GPU energy consumption and converts it to CO2 based on regional energy mix. It's validated by multiple research papers and used by organizations like Hugging Face.
-
-**Q: Can this be applied to other ML problems?**
-A: Yes! These are general-purpose techniques applicable to any machine learning task. Feature selection, early stopping, and algorithm choice benefit virtually all ML workflows.
-
-**Q: What's the most impactful single technique?**
-A: Algorithm choice—switching from RandomForest to LightGBM—provides the largest single improvement. But the real power comes from combining techniques, as they create multiplicative rather than just additive benefits.
-
-**Q: How long did this project take?**
-A: Research phase: 2-3 weeks analyzing 30+ papers. Implementation: 1-2 weeks coding and testing. Documentation: 1 week creating 170+ pages. Total: approximately 4-6 weeks of focused work.
-
-**Q: What makes this project unique?**
-A: Four things: (1) Combines 8 techniques systematically, (2) Backed by 30+ research papers, (3) Introduces novel CEGI metric, (4) Provides three-tier approach for different use cases. Most projects do one or two of these—we did all four.
-
-**Q: What about inference time and deployment?**
-A: Our optimizations reduce both training AND inference time. Fewer features mean faster predictions. Lighter models mean easier deployment. The benefits extend throughout the entire ML lifecycle.
-
-**Q: How does this scale to production?**
-A: Extremely well. Our 5.4x speedup on 1,000 samples translates proportionally to larger datasets. At 1 million samples, you save hours per training run. With 1,000 runs daily, you save thousands of hours annually.
+**Planned Phase 3 Extensions:**
+- Live RAPL / NVML hardware counter integration on Linux GPU servers.
+- Live regional carbon-intensity API integration for `CarbonScheduler`.
+- Neural tabular / deep learning compression (INT8 quantization and knowledge distillation) with the same quality-guarded Pareto accounting.
 
 ---
 
-## 📊 Visual Aids Checklist
+### 11. Conclusion
 
-### Must-Show Visualizations
+This project evolved from a dataset-specific prototype into **`carbon_automl`**, a production-grade, scientifically honest carbon-aware AutoML framework. By auditing and uncovering the `MUAC` leakage behind the preliminary `100%` score, enforcing strict training-only preprocessing and CV-only Optuna tuning, replacing opaque CEGI ratios with quality-guarded Pareto selection and statistical validation, and deploying CLI, FastAPI, Streamlit, Docker, and 104 automated pytest tests, this work demonstrates **how sustainable AI should be engineered: grounded in data integrity, statistical rigor, and transparent carbon accounting.**
 
-✅ **comprehensive_dashboard.png**
-- Use as your main results slide
-- Shows all metrics at once
-- Professional and publication-quality
+---
 
-✅ **emissions_time_comparison.png**
-- Clearly shows the 5.4x speedup
-- Highlights CO2 efficiency
-- Easy to understand at a glance
+### 12. Key Academic References & Tools
 
-✅ **cegi_comparison.png**
-- Demonstrates your novel CEGI metric
-- Shows which model is most carbon-efficient
-- Unique contribution to the field
+1. **Strubell, E., Ganesh, A., & McCallum, A. (2019).** "Energy and Policy Considerations for Deep Learning in NLP." *ACL 2019*. DOI: `10.18653/v1/P19-1355`
+2. **Schwartz, R., et al. (2020).** "Green AI." *Communications of the ACM, 63(12)*. DOI: `10.1145/3381831`
+3. **Patterson, D., et al. (2021).** "Carbon Emissions and Large Neural Network Training." *arXiv:2104.10350*
+4. **Henderson, P., et al. (2020).** "Towards the Systematic Reporting of the Energy and Carbon Footprints of Machine Learning." *JMLR, 21(248)*
+5. **Lacoste, A., et al. (2019).** "Quantifying the Carbon Emissions of Machine Learning." *arXiv:1910.09700*
+6. **Ke, G., et al. (2017).** "LightGBM: A Highly Efficient Gradient Boosting Decision Tree." *NeurIPS 30*
+7. **Akiba, T., et al. (2019).** "Optuna: A Next-generation Hyperparameter Optimization Framework." *KDD 2019*
+8. **Guyon, I., & Elisseeff, A. (2003).** "An Introduction to Variable and Feature Selection." *JMLR, 3*
+9. **Prechelt, L. (1998).** "Early Stopping — But When?" *Neural Networks: Tricks of the Trade*
+10. **Stack:** Python 3.10, `scikit-learn`, `lightgbm`, `optuna`, `codecarbon`, `pydantic`, `fastapi`, `streamlit`, `plotly`, `matplotlib`, `scipy`, `pytest`, `Docker`.
 
-✅ **accuracy_vs_emissions.png**
-- Shows the accuracy-efficiency trade-off
-- Illustrates the three-tier approach
-- Helps audience understand options
+---
 
-✅ **accuracy_comparison.png**
-- Proves accuracy is maintained
-- Addresses the main concern about optimization
-- Shows 100% accuracy for best model
+## 📊 Recommended Slide Structure (18 Slides · 15 Minutes)
 
-### Code Snippets to Show (Optional)
+- **Slide 1: Title Slide** — *Carbon-Efficient Machine Learning for Sustainable Model Training (`carbon_automl`)*
+- **Slide 2: Abstract & Core Research Question** (1 min) — Best predictive quality with minimal justified energy & CO₂e, without sacrificing data integrity.
+- **Slide 3: Problem Statement & Motivation** (1.5 min) — Hidden compute waste vs. invalid "Green ML" claims (unmeasured noise, silent quality drops, data leakage).
+- **Slide 4: Phase 0 Audit — Why Phase 1's 100% Accuracy Was Invalid** (1.5 min) — Show MUAC threshold ranges (`Severe < 11.5`, `Moderate 11.5–12.4`, `Normal >= 12.5`), Optuna test-set leakage, and raw CEGI flaw.
+- **Slide 5: Research Gap & Literature Foundations** (1 min) — Integrating leakage auditing, quality gates, statistical validation, and carbon accounting in one framework.
+- **Slide 6: Upgraded Architecture (`carbon_automl`)** (1.5 min) — Modular pipeline diagram: Ingestion → Profiling → Leakage → Isolated Split → Train-Only Preprocessing → CV & HPO → Carbon & Pareto Selection → Carbon Passport.
+- **Slide 7: Non-Negotiable Data Integrity & Lossless Transforms** (1 min) — SHA-256 fingerprinting, `DataIntegrityError`, `safe_downcast` round-trip verification.
+- **Slide 8: Leakage Detection Engine (7+ Heuristics)** (1 min) — Single-feature DecisionTree (`1.0000`), perfect range separation, MI anomaly (`97.8%`), group/temporal checks—flag, never auto-delete.
+- **Slide 9: Rigorous Evaluation & Fair Optuna HPO** (1 min) — Stratified/Group/TimeSeries/Nested CV, isolated 20% holdout, calibration (`Brier`, `ECE`), controlled ablation.
+- **Slide 10: Replacing CEGI — Honest Carbon Accounting & Pareto Frontier** (1.5 min) — `CO₂e = kWh × 0.7`, kWh + Joules, ±50–100% uncertainty, Bonferroni Wilcoxon tests, quality/recall tolerance enforcement.
+- **Slide 11: Malnutrition Results (With vs. Without MUAC) & Ablation** (1.5 min) — Transparent reporting of collapse from `1.0000` to `0.3150` CV `macro_f1` and why ablation rejected FS/PCA/HPO on those 6 covariates.
+- **Slide 12: Cross-Dataset Results (5 Public CSV/Parquet Datasets)** (1.5 min) — Linear models win on small data (`Breast Cancer 0.9787`, `Diabetes 0.4808`); `LightGBM` wins on `California Housing` (`R² 0.8338`, `13.5×` less training energy than RF).
+- **Slide 13: Phase 5 Size-Aware Optimization & 10k–1M Scaling** (1 min) — Complexity tiers, chunked inference (`chunk=50,000` at 1M rows, `61.07 MB` peak RAM).
+- **Slide 14: Lifecycle Intelligence — Retraining Cache & Carbon Passport** (1 min) — Content-hash reuse across renamed files; JSON/HTML Carbon Passports.
+- **Slide 15: Live Interfaces Demo** (1 min) — CLI (`python main.py --config config.yaml`), FastAPI `/predict` honesty disclaimer, 12-page Streamlit dashboard, offline HTML/PDF reports.
+- **Slide 16: Testing, CI & Reproducibility** (0.5 min) — **104 passing pytest tests** (`67%` coverage), GitHub Actions CI, Docker Compose.
+- **Slide 17: Limitations & Future Work** (0.5 min) — Windows hardware sensor limits, experimental `CarbonScheduler`, Phase 3 roadmap.
+- **Slide 18: Conclusion & Q&A** — Summary + references.
 
-If you have time and audience is technical:
+---
 
-**Memory Optimization (from utils.py):**
+## 🎯 Key Talking Points (Scientifically Accurate)
+
+- **On the Phase 0 Audit:** *"Instead of accepting a suspicious 100% accuracy from Phase 1, we audited the data and proved MUAC is a deterministic diagnostic threshold. Our framework automatically flags that leakage before training."*
+- **On Honest Results:** *"When MUAC is excluded, the remaining 6 columns only achieve 0.3150 CV macro-F1—proving the original dataset cannot support clinical claims without external ground truth. Good engineering reports negative findings transparently."*
+- **On Replacing CEGI:** *"Dividing accuracy by CO₂ hides poor accuracy and measurement noise. We replaced raw CEGI with quality-guarded Pareto selection, explicit ±50–100% sub-second uncertainty, and Wilcoxon significance testing."*
+- **On When Green AI Truly Matters:** *"On tiny 500-row datasets, logistic regression or ridge is both more accurate and greener. On 20,640-row California Housing, LightGBM achieves higher R² (0.8338 vs. 0.7935) while consuming ~13.5× less estimated training energy than RandomForest."*
+
+---
+
+## 💬 Viva / Q&A Preparation
+
+**Q: Why did Phase 1 achieve 100% accuracy, and why did it drop to ~0.315 macro-F1 when you fixed it?**  
+A: In `child_health_westbengal_1000.csv`, `Mid-Upper Arm Circumference (cm)` separates `Severe` (`8.4–11.4`), `Moderate` (`11.5–12.4`), and `Normal` (`12.5–19.1`) with zero overlap—essentially encoding the target label directly. Phase 1 also tuned Optuna on the test set. Removing MUAC reveals the true signal of the remaining 6 covariates, which is near-chance (`ROC-AUC = 0.5365`). Catching this is a core scientific contribution of the upgraded framework.
+
+**Q: Why did you replace the original CEGI (`Accuracy / CO₂`) metric?**  
+A: `Accuracy / CO₂` is dimensionally incoherent (`kg⁻¹`), cannot be compared across datasets, ignores uncertainty, and can reward a broken model that consumes near-zero energy. We replaced it with raw measurements plus normalized energy/carbon efficiency, quality retention %, reduction %, and a strict quality/recall floor (`quality_tolerance = 0.005`).
+
+**Q: How do you guarantee zero data leakage during preprocessing, feature selection, and HPO?**  
+A: An isolated 20% holdout split is carved out first (using `GroupShuffleSplit` or chronological ordering when configured). `UniversalPreprocessor`, `FeatureSelector`, and `HyperparameterOptimizer` (Optuna TPE + `MedianPruner`) operate strictly inside training folds via cross-validation—the holdout test set is touched once at the very end.
+
+**Q: How do you measure energy, and why do you report ±50–100% uncertainty on small runs?**  
+A: We wrap CodeCarbon per pipeline phase (ingestion, preprocessing, CV, HPO, training, inference) and fall back to duration-based CPU estimates (`10 W/core`) when hardware RAPL/NVML counters are unavailable. Because sub-second workloads are shorter than OS sampling intervals, background-process jitter dominates; `StatisticalAnalyzer.is_demonstrably_greener()` refuses to claim savings without `p < 0.05` significance across repeated runs.
+
+**Q: Why wouldn't you always downcast `float64` to `float32` for 50% memory savings?**  
+A: Blind downcasting can silently truncate precision on sensitive measurements or IDs. `safe_downcast()` validates round-trip equality (`original == converted.astype(original.dtype)`) and rejects unsafe conversions.
+
+**Q: How does the framework avoid unnecessary retraining?**  
+A: `RetrainingManager` hashes dataset bytes (SHA-256), target/exclusions, task type, random seed, preprocessing config, and schema. Even if a CSV file is renamed or moved, an identical byte-content dataset hits the cache (`reused_cached_model = True`) without overwriting existing versioned artifacts.
+
+**Q: Can this run on any unseen CSV or Parquet dataset without editing code?**  
+A: Yes. You only update `config.yaml` (`dataset_path`, `target_column`, optional `exclude_columns`, `group_column`, `timestamp_column`) and run `python main.py --config config.yaml`. We verified this end-to-end across 5 structurally different CSV and Parquet datasets (classification and regression).
+
+---
+
+## 📊 Visual Aids & Live Demo Checklist
+
+### Generated Experiment Artifacts (`experiments/charts_20261111_193047/` & `experiments/`)
+- ✅ `report_20261111_193047.html` — 24-section self-contained offline research report with `MEASURED` / `ESTIMATED` / `CALCULATED` badges.
+- ✅ `report_20261111_193047.pdf` — Multi-page PDF executive & technical report.
+- ✅ `carbon_passport_decision_tree_20261111_193047.json` / `.html` — Model Carbon Passport.
+- ✅ `model_comparison.png`, `pareto_frontier.png`, `energy_by_phase.png`, `confusion_matrix.png`, `feature_importance.png`, `ablation_results.png` (all 150 DPI).
+- *(Archived Phase 1 charts remain preserved in `Phase_1/visualizations/` for historical comparison.)*
+
+### Code Snippets Worth Showing
+**1. Lossless Round-Trip Downcasting (`carbon_automl/core/preprocessing.py`):**
 ```python
-# Convert float64 to float32 (50% memory reduction)
-df = df.astype('float32')
+converted = original.astype(target_dtype)
+round_tripped = converted.astype(series.dtype)
+if not np.array_equal(original.values, round_tripped.values):
+    raise ValueError("Precision loss detected in round-trip conversion.")
 ```
 
-**Feature Selection (from Optimized.py):**
+**2. Quality-Guarded Pareto Selection (`carbon_automl/intelligence/model_selector.py`):**
 ```python
-# Select top 6 features using mutual information
-selector = SelectKBest(mutual_info_classif, k=6)
-X_selected = selector.fit_transform(X_train, y_train)
+violations = [m["name"] for m in model_results if _quality(m) < quality_min]
+# Models violating quality_min or critical_class_recall_constraints are excluded;
+# falls back to baseline with explicit justification if none pass.
 ```
 
-**Early Stopping (from Optimized.py):**
-```python
-# Train with validation monitoring
-model.fit(X_train, y_train, 
-          eval_set=[(X_test, y_test)])
+**3. Live Demo Commands:**
+```bash
+# Profile & detect target leakage
+python main.py --config config.yaml profile
+
+# Full training pipeline + Carbon Passport + HTML/PDF reports
+python main.py --config config.yaml
+
+# Run 104 automated pytest checks
+python -m pytest tests/ -v --cov=carbon_automl
+
+# Start FastAPI & 12-page Streamlit Dashboard
+uvicorn carbon_automl.api.main:app --host 0.0.0.0 --port 8000
+streamlit run carbon_automl/dashboard/app.py
 ```
 
 ---
 
-## 🏆 Key Statistics to Memorize
+## 🏆 Verified Numbers to Memorize
 
-### Core Numbers
-- **5.4x** speedup (0.27s → 0.05s)
-- **100%** accuracy maintained
-- **14%** feature reduction (7 → 6)
-- **8** optimization techniques
-- **3** model variants
-- **30+** research papers analyzed
-- **170+** pages of documentation
-- **1,000** samples in dataset
-
-### Impact Numbers
-- **50%** memory reduction (float64 → float32)
-- **43%** feature reduction with PCA (7 → 4)
-- **13.5x** speedup for minimal model
-- **98.5%** accuracy for balanced models
-- **119,004** CEGI score (best model)
-
-### Scale Numbers
-- Training one large model = **5 cars' lifetime emissions**
-- At 1M training runs: **thousands of tons CO2** saved annually
-- Global AI industry: **millions of models** trained daily
+- **104** passing pytest tests (`67%` total statement coverage across `carbon_automl`)
+- **5** real/public datasets tested (CSV & Parquet; binary, multiclass & regression)
+- **7+** automated leakage heuristics (catching MUAC `1.0000` single-feature accuracy & `97.8%` MI)
+- **0.7 kg CO₂e/kWh** configurable grid carbon intensity default (India)
+- **0.005** (`0.5` percentage points) default quality protection tolerance
+- **13.5×** lower estimated training energy for `LightGBM` vs `RandomForest` on `20,640`-row California Housing (`R² 0.8338` vs `0.7935`)
+- **10k / 100k / 1M** rows verified in synthetic scaling (`61.07 MB` peak RAM & `chunk=50,000` at 1M rows)
+- **12** Streamlit dashboard pages + **6** FastAPI endpoints + **7** CLI subcommands
 
 ---
 
-## ✅ Pre-Presentation Checklist
-
-### 24 Hours Before
-- [ ] Review all 11 sections (200-250 words each)
-- [ ] Practice presentation timing (aim for 12-13 minutes, leaving 2-3 for Q&A)
-- [ ] Verify all visualizations are generated and high-quality
-- [ ] Test any code demonstrations
-- [ ] Prepare backup slides with key numbers
-- [ ] Print handouts if required
-
-### 1 Hour Before
-- [ ] Test presentation equipment (projector, laptop, clicker)
-- [ ] Have backup copy of presentation (USB drive, cloud)
-- [ ] Review Q&A answers
-- [ ] Do a quick run-through of key talking points
-- [ ] Relax and stay confident
-
-### During Presentation
-- [ ] Speak clearly and at moderate pace
-- [ ] Make eye contact with audience
-- [ ] Point to specific elements in visualizations
-- [ ] Stay within time limits for each section
-- [ ] Pause for questions if appropriate
-- [ ] Show enthusiasm for your work
-
-### After Presentation
-- [ ] Answer questions confidently
-- [ ] Offer to share documentation
-- [ ] Thank the audience and evaluators
-- [ ] Be open to feedback and suggestions
-
----
-
-## 🎓 Confidence Boosters
-
-### What You've Accomplished
-
-✅ **Comprehensive Research**: Analyzed 30+ academic papers
-✅ **Systematic Implementation**: 8 optimization techniques
-✅ **Significant Results**: 5.4x speedup, 100% accuracy
-✅ **Novel Contribution**: CEGI metric for carbon efficiency
-✅ **Professional Documentation**: 170+ pages
-✅ **Practical Framework**: Three-tier approach for different use cases
-✅ **Reproducible Work**: Complete source code and instructions
-✅ **Real-World Impact**: Scalable to prevent tons of CO2
-
-### Why This Project Stands Out
-
-**Scientific Rigor**: Every technique backed by peer-reviewed research
-**Comprehensive Approach**: 8 techniques combined systematically
-**Practical Results**: 5.4x speedup with no accuracy loss
-**Innovation**: Novel CEGI metric
-**Documentation Quality**: Publication-ready materials
-**Scalability**: Applicable to any ML problem
-**Environmental Impact**: Addresses critical sustainability challenge
-
----
-
-## 🚀 Final Words
-
-You've created a comprehensive, well-researched, and impactful project that addresses one of the most pressing challenges in modern AI: sustainability. Your systematic approach, combining eight optimization techniques backed by 30+ research papers, demonstrates both scientific rigor and practical applicability.
-
-The results speak for themselves: 5.4x speedup while maintaining 100% accuracy proves that sustainable AI doesn't require sacrificing performance. Your three-tier approach provides flexibility for different use cases, and the novel CEGI metric fills a real gap in how we evaluate carbon-efficient models.
-
-With 170+ pages of documentation, professional visualizations, and complete source code, you've created work that's not just a college project—it's a contribution to the field of sustainable AI that others can build upon.
-
-**You're ready. You've got this. Go show them what sustainable AI looks like!** 🌍🚀
-
----
-
-**Document Version:** 2.0  
-**Last Updated:** May 9, 2026  
-**Purpose:** Complete presentation guide with 200-250 words per section
-**Total Word Count:** 2,750+ words across 11 main sections
-
----
-
-**Good luck with your presentation!** 🎉
+**Document Version:** 3.0 (Phase 2 Upgrade)  
+**Last Updated:** November 12, 2026  
+**Repository:** `https://github.com/aninda8680/Carbon-Emission.git` (latest upgrade commit `f23f877`)

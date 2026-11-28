@@ -95,6 +95,7 @@ class HTMLReportGenerator:
                 self._sec_22_carbon_passport(res),
                 self._sec_23_threats_to_validity(res),
                 self._sec_24_known_limitations(res),
+                self._sec_25_green_proof(res),
             ]
         )
 
@@ -948,3 +949,73 @@ class HTMLReportGenerator:
         ]
         items = "".join(f"<li>{self._esc(l)}</li>" for l in lims)
         return f'<div class="section" id="sec-24"><h2>24. Known Limitations</h2><ul>{items}</ul></div>'
+
+    def _sec_25_green_proof(self, res: dict) -> str:
+        proof = res.get("green_proof")
+        if not proof:
+            return ""
+        naive = proof.get("naive", {})
+        green = proof.get("green", {})
+        comp = proof.get("comparison", {})
+        metric = proof.get("primary_metric", "macro_f1")
+
+        n_score = f"{naive.get('test_score_mean', 0.0):.4f} ± {naive.get('test_score_std', 0.0):.4f}"
+        g_score = f"{green.get('test_score_mean', 0.0):.4f} ± {green.get('test_score_std', 0.0):.4f}"
+        n_kwh = f"{naive.get('energy_kwh_mean', 0.0):.3e} ± {naive.get('energy_kwh_std', 0.0):.3e}"
+        g_kwh = f"{green.get('energy_kwh_mean', 0.0):.3e} ± {green.get('energy_kwh_std', 0.0):.3e}"
+        n_co2 = f"{naive.get('co2_kg_mean', 0.0):.3e} ± {naive.get('co2_kg_std', 0.0):.3e}"
+        g_co2 = f"{green.get('co2_kg_mean', 0.0):.3e} ± {green.get('co2_kg_std', 0.0):.3e}"
+        n_time = f"{naive.get('time_seconds_mean', 0.0):.2f} ± {naive.get('time_seconds_std', 0.0):.2f}"
+        g_time = f"{green.get('time_seconds_mean', 0.0):.2f} ± {green.get('time_seconds_std', 0.0):.2f}"
+
+        kwh_sav = comp.get('kwh_savings_pct', 0.0)
+        co2_sav = comp.get('co2_savings_pct', 0.0)
+        time_sav = comp.get('time_savings_pct', 0.0)
+        delta_score = comp.get('score_delta', 0.0)
+
+        table = f"""
+        <table class="table">
+          <thead>
+            <tr><th>Metric</th><th>Naive Pipeline</th><th>Green Pipeline</th><th>Savings / Delta</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Test {self._esc(metric)}</td><td>{n_score}</td><td>{g_score}</td><td>{delta_score:+.4f}</td></tr>
+            <tr><td>Total Energy (kWh)</td><td>{n_kwh}</td><td>{g_kwh}</td><td><strong>{kwh_sav:+.1f}%</strong></td></tr>
+            <tr><td>Total CO2e (kg)</td><td>{n_co2}</td><td>{g_co2}</td><td><strong>{co2_sav:+.1f}%</strong></td></tr>
+            <tr><td>Pipeline Time (s)</td><td>{n_time}</td><td>{g_time}</td><td><strong>{time_sav:+.1f}%</strong></td></tr>
+            <tr><td>Models Evaluated</td><td>{naive.get('models_evaluated_mean', 0.0):.1f}</td><td>{green.get('models_evaluated_mean', 0.0):.1f}</td><td>{green.get('models_evaluated_mean', 0.0) - naive.get('models_evaluated_mean', 0.0):+.1f} models</td></tr>
+          </tbody>
+        </table>
+        <p><strong>Statistical Significance:</strong> {self._esc(str(comp.get('statistical_significance_note', 'N/A')))}</p>
+        """
+        def phase_rows(rows):
+            if not rows:
+                return '<tr><td colspan="4">No phase measurements recorded.</td></tr>'
+            return ''.join(
+                f"<tr><td><strong>{self._esc(str(row.get('phase', '')))}</strong></td>"
+                f"<td>{float(row.get('time_s', 0.0)):.4f}</td>"
+                f"<td>{float(row.get('energy_kwh', 0.0)):.3e}</td>"
+                f"<td>{float(row.get('co2_kg', 0.0)):.3e}</td></tr>"
+                for row in rows
+            )
+        phase_table = (
+            '<h3>Per-phase diagnostic measurements (mean per run)</h3>'
+            '<p class="muted">The headline time, energy and CO2 all use the identical enclosing scope: '
+            'ingestion through holdout inference. Phase measurements are diagnostic and are not summed into it.</p>'
+            '<h4>Naive pipeline</h4><table><thead><tr><th>Phase</th><th>Time (s)</th><th>kWh</th><th>CO2e (kg)</th></tr></thead><tbody>'
+            + phase_rows(naive.get('phase_table', [])) + '</tbody></table>'
+            '<h4>Green pipeline</h4><table><thead><tr><th>Phase</th><th>Time (s)</th><th>kWh</th><th>CO2e (kg)</th></tr></thead><tbody>'
+            + phase_rows(green.get('phase_table', [])) + '</tbody></table>'
+        )
+        stats = comp.get('endpoint_statistics', {})
+        stat_rows = ''
+        for label, key in ((f'Test {metric}', 'accuracy'), ('Energy (kWh)', 'energy_kwh'), ('CO2e (kg)', 'co2_kg')):
+            item = stats.get(key, {})
+            nn, gg, ww = item.get('naive', {}), item.get('green', {}), item.get('wilcoxon', {}) or {}
+            stat_rows += (f'<tr><td>{self._esc(label)}</td><td>{nn.get("mean", 0):.4g} &plusmn; {nn.get("std", 0):.3g}; '
+                          f'95% CI [{nn.get("ci_lower", 0):.4g}, {nn.get("ci_upper", 0):.4g}]</td>'
+                          f'<td>{gg.get("mean", 0):.4g} &plusmn; {gg.get("std", 0):.3g}; '
+                          f'95% CI [{gg.get("ci_lower", 0):.4g}, {gg.get("ci_upper", 0):.4g}]</td>'
+                          f'<td>{ww.get("p_value", "N/A")}</td></tr>')
+        stats_table = '<h3>Repeated-run statistics</h3><table><thead><tr><th>Endpoint</th><th>Naive mean ± SD; 95% bootstrap CI</th><th>Green mean ± SD; 95% bootstrap CI</th><th>Wilcoxon p</th></tr></thead><tbody>' + stat_rows + '</tbody></table>'
+        return f'<div class="section" id="sec-25"><h2>25. Green-Proof Benchmark (Naive vs Green Pipeline)</h2>{table}{stats_table}{phase_table}</div>'

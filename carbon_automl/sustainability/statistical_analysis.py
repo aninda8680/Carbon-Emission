@@ -6,7 +6,7 @@ Design constraints
 * NEVER claims one model is "greener" without statistically significant
   evidence at p < 0.05 (Bonferroni-corrected for multiple comparisons).
 * All public methods return plain dicts — no hidden state.
-* At n < 5 samples per group, the Wilcoxon signed-rank test is unreliable;
+* At n < 10 samples per group, the Wilcoxon signed-rank test is not reported;
   the module returns None with an explanation rather than a spurious p-value.
 """
 
@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
         "Install with: pip install scipy"
     )
 
-_MIN_SAMPLES_WILCOXON = 5  # Minimum group size for a reliable Wilcoxon test.
+_MIN_SAMPLES_WILCOXON = 10  # Benchmark policy: minimum paired sample size.
 
 
 # ---------------------------------------------------------------------------

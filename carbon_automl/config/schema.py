@@ -126,7 +126,7 @@ class CarbonAutoMLConfig(BaseModel):
     # Energy measurement                                                   #
     # ------------------------------------------------------------------ #
     measurement_repetitions: int = Field(
-        3,
+        10,
         ge=1,
         description="Number of times each energy measurement is repeated for averaging.",
     )
@@ -150,6 +150,141 @@ class CarbonAutoMLConfig(BaseModel):
         description=(
             "Pearson |r| threshold with the target above which a numerical "
             "feature is flagged as potentially leaky."
+        ),
+    )
+    leakage_on_critical_action: Literal["warn", "stop", "auto_exclude"] = Field(
+        "warn",
+        description=(
+            "What to do when critical leakage is detected. "
+            "'warn' (default): print a prominent warning and continue. "
+            "'stop': raise RuntimeError and abort the pipeline. "
+            "'auto_exclude': remove the leaky column(s) automatically and continue."
+        ),
+    )
+
+    # ------------------------------------------------------------------ #
+    # Task 1 – Early Stopping                                              #
+    # ------------------------------------------------------------------ #
+    early_stopping_enabled: bool = Field(
+        True,
+        description=(
+            "Enable LightGBM (and XGBoost if enabled) early stopping during "
+            "cross-validation to reduce unnecessary training iterations."
+        ),
+    )
+    early_stopping_rounds: int = Field(
+        20,
+        ge=1,
+        description=(
+            "Number of rounds without improvement before stopping a boosting "
+            "run early. Applies to LightGBM and XGBoost."
+        ),
+    )
+    early_stopping_val_fraction: float = Field(
+        0.15,
+        gt=0.0,
+        lt=1.0,
+        description=(
+            "Fraction of each CV training fold used as the early-stopping "
+            "validation split (taken from the fold's training partition only)."
+        ),
+    )
+
+    # ------------------------------------------------------------------ #
+    # Task 2 – Feature Selection (before model comparison)                 #
+    # ------------------------------------------------------------------ #
+    feature_selection_enabled: bool = Field(
+        True,
+        description=(
+            "Run mutual-information feature selection on the preprocessed "
+            "training data BEFORE model cross-validation."
+        ),
+    )
+    feature_selection_k: int | None = Field(
+        None,
+        description=(
+            "Number of top MI features to keep. None = keep top 70%% of features "
+            "(or all if fewer than 3 features)."
+        ),
+    )
+    feature_selection_threshold: float | None = Field(
+        None,
+        description=(
+            "MI score threshold: drop features whose score is below this value. "
+            "Takes precedence over feature_selection_k when set."
+        ),
+    )
+
+    # ------------------------------------------------------------------ #
+    # Task 4 – Cheap-First Evaluation                                      #
+    # ------------------------------------------------------------------ #
+    cheap_first_enabled: bool = Field(
+        True,
+        description=(
+            "Evaluate cheap models first (Dummy → Linear/Logistic → "
+            "DecisionTree → ensembles/boosting). Skip heavy models and "
+            "Optuna tuning when a cheaper model already satisfies the "
+            "quality floor within cheap_first_margin."
+        ),
+    )
+    cheap_first_margin: float = Field(
+        0.02,
+        ge=0.0,
+        description=(
+            "A cheap model that reaches baseline_quality - cheap_first_margin "
+            "causes all heavier models to be skipped."
+        ),
+    )
+
+    # ------------------------------------------------------------------ #
+    # Task 5 – Green-Proof Benchmark                                       #
+    # ------------------------------------------------------------------ #
+    green_proof_n_repeats: int = Field(
+        3,
+        ge=1,
+        description=(
+            "Number of times each pipeline (naive and green) is repeated "
+            "in the green-proof benchmark for mean / std reporting."
+        ),
+    )
+
+    # ------------------------------------------------------------------ #
+    # Task 6 – Carbon Measurement Trust                                    #
+    # ------------------------------------------------------------------ #
+    short_run_min_repeats: int = Field(
+        3,
+        ge=1,
+        description=(
+            "Minimum number of repetitions for any measurement whose "
+            "wall-clock duration is below 1 second. Averages out the "
+            "±100%% uncertainty of sub-second CPU-load samples."
+        ),
+    )
+    carbon_intensity_region: str | None = Field(
+        None,
+        description=(
+            "Optional ISO region/country code (e.g. 'IN', 'DE') for per-region "
+            "carbon intensity. When set, overrides carbon_intensity_kg_per_kwh "
+            "if a known intensity can be looked up for the region."
+        ),
+    )
+    # Regional carbon intensities (kg CO₂e/kWh) – user can extend this dict.
+    carbon_intensity_region_map: dict[str, float] = Field(
+        default_factory=lambda: {
+            "IN": 0.70,   # India national average (CEA 2022-23)
+            "US": 0.39,   # US average (EPA eGrid 2022)
+            "DE": 0.37,   # Germany (UBA 2023)
+            "FR": 0.052,  # France (largely nuclear)
+            "GB": 0.21,   # Great Britain (DESNZ 2023)
+            "CN": 0.55,   # China (IEA 2022)
+            "AU": 0.59,   # Australia (DISER 2022)
+            "CA": 0.13,   # Canada (CER 2022)
+            "BR": 0.074,  # Brazil (largely hydro)
+            "JP": 0.44,   # Japan (METI 2022)
+        },
+        description=(
+            "Mapping of ISO country/region code to kg CO₂e/kWh. "
+            "Used when carbon_intensity_region is set."
         ),
     )
 
@@ -176,6 +311,14 @@ class CarbonAutoMLConfig(BaseModel):
                 "validation_strategy='time_series' requires 'timestamp_column' to be set."
             )
         return self
+
+    @field_validator("early_stopping_val_fraction", mode="before")
+    @classmethod
+    def _coerce_es_val_fraction(cls, v: object) -> float:
+        v = float(v)
+        if not (0.0 < v < 1.0):
+            raise ValueError("early_stopping_val_fraction must be in (0, 1).")
+        return v
 
     model_config = {"extra": "forbid", "validate_assignment": True}
 

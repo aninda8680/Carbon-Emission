@@ -41,7 +41,7 @@ carbon_intensity_kg_per_kwh: 0.7
 carbon_intensity_source: "user_configured"  # user_configured | electricitymap | watttime
 
 # Hard budget (kg CO₂). null = no limit.
-# If set, models whose training+amortised inference cost exceeds this are excluded.
+# If set, ModelSelector will refuse any model over budget and report the conflict.
 carbon_budget_kg: null
 
 # --------------- Output Directories ---------------
@@ -60,3 +60,35 @@ measurement_repetitions: 3
 leakage_single_feature_threshold: 0.95
 # Pearson/Spearman correlation with target above this → high leakage warning.
 leakage_correlation_threshold: 0.95
+# What to do on critical leakage: warn | stop | auto_exclude
+leakage_on_critical_action: "warn"
+
+# --------------- Task 1: Early Stopping ---------------
+# Apply early stopping to LightGBM (and XGBoost) during cross-validation.
+# A 15% val-split is carved from each CV fold's training data only.
+early_stopping_enabled: true
+early_stopping_rounds: 20       # Rounds without improvement → stop
+early_stopping_val_fraction: 0.15  # Fraction of fold-train used as val
+
+# --------------- Task 2: Feature Selection (before model comparison) ---------------
+# Runs MI selection on preprocessed training data before the model zoo CV.
+feature_selection_enabled: true
+feature_selection_k: null          # null = keep top 70% of features
+feature_selection_threshold: null  # null = use k; set a MI score floor to override k
+
+# --------------- Task 4: Cheap-First Evaluation ---------------
+# Evaluate cheap models first; skip heavy models if quality floor already met.
+cheap_first_enabled: true
+cheap_first_margin: 0.02    # Skip heavy models if cheap model is within 2 pp of quality_min
+
+# --------------- Task 5: Green-Proof Benchmark ---------------
+# Number of times each pipeline is repeated in `python main.py green-proof`.
+green_proof_n_repeats: 10
+
+# --------------- Task 6: Carbon Measurement Trust ---------------
+# Minimum repetitions for sub-second measurements (averages out ±100% noise).
+short_run_min_repeats: 3
+# Optional ISO region code for per-region carbon intensity (overrides carbon_intensity_kg_per_kwh).
+# Examples: IN (India 0.70), US (0.39), DE (0.37), FR (0.052), GB (0.21)
+carbon_intensity_region: null
+

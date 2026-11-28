@@ -5,13 +5,14 @@ Usage:
     python main.py --config config.yaml [subcommand] [options]
 
 Subcommands:
-    profile    Profile dataset and report leakage warnings.
-    train      Full training pipeline (default).
-    benchmark  Repeated-CV training for statistical comparison.
-    report     Generate HTML report from saved experiment results.
-    predict    Run predictions with a saved model on a new CSV.
-    compare    Compare two experiment result JSON files.
-    validate   Validate config + dataset without training.
+    profile      Profile dataset and report leakage warnings.
+    train        Full training pipeline (default).
+    benchmark    Repeated-CV training for statistical comparison.
+    report       Generate HTML report from saved experiment results.
+    predict      Run predictions with a saved model on a new CSV.
+    compare      Compare two experiment result JSON files.
+    validate     Validate config + dataset without training.
+    green-proof  Naive vs Green pipeline comparison benchmark (Task 5).
 
 If no subcommand is given, the full training pipeline runs (same as `train`).
 """
@@ -25,6 +26,7 @@ import logging
 import os
 import platform
 import sys
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -291,6 +293,28 @@ def run_pipeline(
         getattr(cfg, "_carbon_intensity_source_fallback", "user_configured"),
     )
 
+    # Task 6: resolve per-region carbon intensity if configured
+    carbon_intensity = cfg.carbon_intensity_kg_per_kwh
+    region = getattr(cfg, "carbon_intensity_region", None)
+    if region:
+        region_map = getattr(cfg, "carbon_intensity_region_map", {})
+        region_upper = region.upper()
+        if region_upper in region_map:
+            carbon_intensity = region_map[region_upper]
+            intensity_source = f"region_map:{region_upper}"
+            logger.info(
+                "Task 6: Using regional carbon intensity for '%s': %.4f kg CO₂e/kWh",
+                region_upper,
+                carbon_intensity,
+            )
+        else:
+            logger.warning(
+                "Task 6: Region '%s' not found in carbon_intensity_region_map — "
+                "falling back to carbon_intensity_kg_per_kwh=%.4f",
+                region_upper,
+                carbon_intensity,
+            )
+
     results: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "benchmark_mode": benchmark_mode,
@@ -327,9 +351,13 @@ def run_pipeline(
     if not DataIngestionEngine:
         raise RuntimeError("DataIngestionEngine is required to run the pipeline.")
 
-    monitor = EnergyMonitor(carbon_intensity_kg_per_kwh=cfg.carbon_intensity_kg_per_kwh) if EnergyMonitor else None
+    monitor = EnergyMonitor(carbon_intensity_kg_per_kwh=carbon_intensity) if EnergyMonitor else None
+    # One wall-clock boundary is captured for every run. Energy is the sum of
+    # non-overlapping instrumented phase tasks; a second concurrent CodeCarbon
+    # tracker would perturb the workload being measured.
+    scope_started_at: float | None = None
     calc = CarbonCalculator(
-        carbon_intensity_kg_per_kwh=cfg.carbon_intensity_kg_per_kwh,
+        carbon_intensity_kg_per_kwh=carbon_intensity,
         intensity_source=intensity_source,
     ) if CarbonCalculator else None
 
@@ -350,6 +378,7 @@ def run_pipeline(
     # ── Step 1: Data Ingestion & Integrity ────────────────────────────────
     _print_banner("Step 1 · Data Ingestion & Integrity")
     dataset_file = _resolve_path(cfg.dataset_path)
+    scope_started_at = time.perf_counter()
     if monitor:
         monitor.start("ingestion")
     X, y, metadata = DataIngestionEngine().load(
@@ -427,8 +456,32 @@ def run_pipeline(
         )
         results["leakage_warnings"] = leakage_warnings
         has_critical = _print_leakage_warnings(leakage_warnings)
-        if has_critical and interactive_pause and sys.stdin.isatty():
-            input("\n  Press Enter to acknowledge critical leakage warning and continue (or Ctrl+C to abort)... ")
+
+        # Task 7 – configurable leakage action
+        leakage_action = getattr(cfg, "leakage_on_critical_action", "warn")
+        if has_critical:
+            if leakage_action == "stop":
+                raise RuntimeError(
+                    "Critical data leakage detected and leakage_on_critical_action='stop'. "
+                    "Add the offending column(s) to exclude_columns or change the action to 'warn'."
+                )
+            elif leakage_action == "auto_exclude":
+                critical_feats = [
+                    w.get("feature") for w in leakage_warnings
+                    if w.get("severity") == "critical" and w.get("feature")
+                ]
+                for feat in critical_feats:
+                    if feat in X.columns:
+                        X = X.drop(columns=[feat])
+                        logger.warning(
+                            "[AUTO-EXCLUDE] Critical leakage feature '%s' automatically removed "
+                            "from the feature matrix (leakage_on_critical_action='auto_exclude').",
+                            feat,
+                        )
+                print(f"  [AUTO-EXCLUDE] Removed {len(critical_feats)} critical leakage feature(s): {critical_feats}")
+                results["auto_excluded_features"] = critical_feats
+            elif interactive_pause and sys.stdin.isatty():
+                input("\n  Press Enter to acknowledge critical leakage warning and continue (or Ctrl+C to abort)... ")
     else:
         logger.warning("LeakageDetector unavailable — skipping leakage check.")
 
@@ -584,6 +637,81 @@ def run_pipeline(
         y_test_arr = np.asarray(y_test, dtype=float)
         class_names = []
 
+    # ── Step 5b: Feature Selection BEFORE model comparison (Task 2) ───────
+    # Selection is fitted ONLY on the training split; the same indices are
+    # applied to the test set at final evaluation to avoid leakage.
+    selected_feature_indices: list[int] | None = None
+    fs_X_train_proc = X_train_proc   # may be replaced below
+    fs_X_test_proc = X_test_proc     # mirrored subset for final eval
+    fs_feature_names = feature_names  # may be replaced below
+
+    fs_enabled = getattr(cfg, "feature_selection_enabled", False)
+    if fs_enabled and FeatureSelector and X_train_proc.shape[1] > 1:
+        _print_banner("Step 5b · Feature Selection (Train Split Only, Task 2)")
+        if monitor:
+            monitor.start("feature_selection")
+
+        _fs = FeatureSelector()
+        fs_k = getattr(cfg, "feature_selection_k", None)
+        fs_thresh = getattr(cfg, "feature_selection_threshold", None)
+
+        fs_result = _fs.mutual_information_selection(
+            X_train_proc,
+            y_train_arr,
+            feature_names=feature_names,
+            k=fs_k,  # None → default 70%
+            task_type=task_type,
+            random_state=cfg.random_seed,
+        )
+
+        # If a threshold is set, further filter by MI score
+        if fs_thresh is not None:
+            mi_scores = fs_result["scores"]
+            selected_names_thresh = [
+                n for n in fs_result["selected_features"]
+                if mi_scores.get(n, 0.0) >= fs_thresh
+            ]
+            if len(selected_names_thresh) >= 2:
+                fs_result = {**fs_result, "selected_features": selected_names_thresh}
+            else:
+                logger.warning(
+                    "Task 2: feature_selection_threshold=%.4f too strict "
+                    "(only %d features survive); ignoring threshold.",
+                    fs_thresh, len(selected_names_thresh),
+                )
+
+        sel_names = fs_result["selected_features"]
+        selected_feature_indices = [feature_names.index(n) for n in sel_names]
+        fs_X_train_proc = X_train_proc[:, selected_feature_indices]
+        fs_X_test_proc = X_test_proc[:, selected_feature_indices]
+        fs_feature_names = sel_names
+
+        n_dropped = X_train_proc.shape[1] - len(sel_names)
+        results["feature_selection_premodel"] = {
+            "enabled": True,
+            "original_n_features": X_train_proc.shape[1],
+            "selected_n_features": len(sel_names),
+            "n_dropped": n_dropped,
+            "selected_features": sel_names,
+            "dropped_features": [f for f in feature_names if f not in sel_names],
+            "mi_scores": fs_result.get("scores", {}),
+            "mi_ranking": fs_result.get("ranking", []),
+        }
+        if monitor:
+            m_fs = monitor.stop()
+            _record_phase("feature_selection", m_fs)
+            fs_energy = m_fs.energy_kwh or 0.0
+            results["feature_selection_premodel"]["energy_kwh"] = fs_energy
+            results["feature_selection_premodel"]["energy_joules"] = fs_energy * 3_600_000.0
+
+        print(
+            f"  Task 2 Feature Selection: {X_train_proc.shape[1]} → {len(sel_names)} features "
+            f"({n_dropped} dropped). "
+            f"Top 5 by MI: {fs_result.get('ranking', [])[:5]}"
+        )
+    else:
+        results["feature_selection_premodel"] = {"enabled": False}
+
     # ── Step 7: Cross-Validation across Model Zoo (Train Split Only) ──────
     _print_banner("Step 7 · Model Zoo Cross-Validation")
     primary_metric = "macro_f1" if task_type == "classification" else "r2"
@@ -603,7 +731,7 @@ def run_pipeline(
         for _mname, _mest in size_strategy["model_zoo"].items():
             est_copy = _clone_est(_mest)
             # For medium/larger datasets (>=5k rows), prevent unbounded tree depth in single-thread CV
-            if len(X_train_proc) >= 5000 and _mname in ("random_forest", "extra_trees"):
+            if len(fs_X_train_proc) >= 5000 and _mname in ("random_forest", "extra_trees"):
                 _p = est_copy.get_params()
                 if "n_estimators" in _p:
                     est_copy.set_params(n_estimators=min(50, int(_p["n_estimators"])))
@@ -614,8 +742,8 @@ def run_pipeline(
         zoo = get_model_zoo(
             task_type=task_type,
             enable_xgboost=cfg.enable_xgboost,
-            dataset_size=len(X_train_proc),
-            n_features=X_train_proc.shape[1],
+            dataset_size=len(fs_X_train_proc),
+            n_features=fs_X_train_proc.shape[1],
             random_state=cfg.random_seed,
         )
 
@@ -626,7 +754,7 @@ def run_pipeline(
         _, counts = np.unique(y_train_arr, return_counts=True)
         n_folds = max(2, min(n_folds, int(counts.min())))
     else:
-        n_folds = max(2, min(n_folds, len(X_train_proc)))
+        n_folds = max(2, min(n_folds, len(fs_X_train_proc)))
 
     strategy = cfg.validation_strategy
     if strategy in ("group_kfold", "stratified_group_kfold") and groups_train is None:
@@ -660,7 +788,23 @@ def run_pipeline(
 
     n_reps = cfg.measurement_repetitions if benchmark_mode else 1
 
-    for name, estimator in zoo.items():
+    # Task 1: Early stopping config
+    es_enabled = getattr(cfg, "early_stopping_enabled", False)
+    es_rounds = getattr(cfg, "early_stopping_rounds", 20) if es_enabled else None
+    es_val_frac = getattr(cfg, "early_stopping_val_fraction", 0.15)
+
+    # Task 4: Cheap-first config
+    cheap_first_enabled = getattr(cfg, "cheap_first_enabled", False)
+    cheap_first_margin = getattr(cfg, "cheap_first_margin", 0.02)
+    # quality_min for cheap-first is baseline - quality_tolerance; we don't know
+    # baseline score yet, so we track as we go.
+    # Cheap models are evaluated first (guaranteed by ordered model_zoo).
+    from carbon_automl.evaluation.model_zoo import _CHEAP_MODELS as _CHEAP_MODEL_SET
+    cheap_best_score: float | None = None
+    rf_baseline_probe_score: float | None = None
+    skipped_models: list[dict[str, Any]] = []
+
+    def _train_and_eval_model(name: str, estimator) -> dict[str, Any]:
         rep_energies: list[float] = []
         rep_durations: list[float] = []
         cv_out: dict[str, Any] = {}
@@ -670,15 +814,40 @@ def run_pipeline(
                 monitor.start(f"train_{name}_rep{rep + 1}")
             cv_out = val_engine.cross_validate_model(
                 estimator,
-                X_train_proc,
+                fs_X_train_proc,   # Task 2: use feature-selected data
                 y_train_arr,
                 cv_splitter,
                 metrics_calc,
                 task_type=task_type,
                 groups=groups_train,
+                # Task 1: early stopping parameters
+                early_stopping_rounds=es_rounds,
+                early_stopping_val_fraction=es_val_frac,
+                random_state=cfg.random_seed,
             )
             if monitor:
                 m = monitor.stop()
+                # Task 6: short-run repeated averaging
+                if m.duration_seconds < 1.0 and not benchmark_mode:
+                    short_min = getattr(cfg, "short_run_min_repeats", 3)
+                    extra_needed = max(0, short_min - 1)  # already did 1 rep
+                    for _extra in range(extra_needed):
+                        if monitor:
+                            monitor.start(f"train_{name}_shortrun_extra{_extra + 1}")
+                        val_engine.cross_validate_model(
+                            estimator, fs_X_train_proc, y_train_arr,
+                            cv_splitter, metrics_calc, task_type=task_type,
+                            groups=groups_train,
+                            early_stopping_rounds=es_rounds,
+                            early_stopping_val_fraction=es_val_frac,
+                            random_state=cfg.random_seed,
+                        )
+                        if monitor:
+                            m_extra = monitor.stop()
+                            if m_extra.energy_kwh is not None:
+                                rep_energies.append(m_extra.energy_kwh)
+                            rep_durations.append(m_extra.duration_seconds)
+
                 if m.energy_kwh is not None:
                     rep_energies.append(m.energy_kwh)
                 rep_durations.append(m.duration_seconds)
@@ -692,9 +861,12 @@ def run_pipeline(
 
         mean_energy_kwh = float(np.mean(rep_energies)) if rep_energies else 0.0
         mean_duration_s = float(np.mean(rep_durations)) if rep_durations else 0.0
-        co2_kg = calc.compute_co2(mean_energy_kwh) if calc else mean_energy_kwh * cfg.carbon_intensity_kg_per_kwh
+        co2_kg = calc.compute_co2(mean_energy_kwh) if calc else mean_energy_kwh * carbon_intensity
 
-        entry: dict[str, Any] = {
+        # Task 1: record ES info
+        es_best_iters = cv_out.get("early_stopping_best_iterations", [])
+
+        _entry: dict[str, Any] = {
             "name": name,
             "model_name": name,
             **mean_metrics,
@@ -709,30 +881,132 @@ def run_pipeline(
             "memory_mb": 0.0,
             "energy_measurements_kwh": rep_energies,
             "source": "cv_baseline",
+            "early_stopping_best_iterations": es_best_iters,  # Task 1
         }
-        model_results.append(entry)
+        es_note = ""
+        if es_rounds and any(x is not None for x in es_best_iters):
+            avg_iter = np.mean([x for x in es_best_iters if x is not None])
+            es_note = f" [ES best≈{avg_iter:.0f} iters]"
         print(
-            f"  {name:<22} {primary_metric}={entry['mean_score']:.4f} "
-            f"± {entry['std_score']:.4f} | energy={mean_energy_kwh:.3e} kWh"
+            f"  {name:<22} {primary_metric}={_entry['mean_score']:.4f} "
+            f"± {_entry['std_score']:.4f} | energy={mean_energy_kwh:.3e} kWh{es_note}"
         )
+        return _entry
+
+    # Partition models into cheap vs heavy based on _CHEAP_MODEL_SET
+    cheap_model_items = [(n, est) for n, est in zoo.items() if n in _CHEAP_MODEL_SET]
+    heavy_model_items = [(n, est) for n, est in zoo.items() if n not in _CHEAP_MODEL_SET]
+
+    # Phase 1: Evaluate cheap models first
+    for name, estimator in cheap_model_items:
+        entry = _train_and_eval_model(name, estimator)
+        model_results.append(entry)
+        score = entry["mean_score"]
+        if cheap_best_score is None or score > cheap_best_score:
+            cheap_best_score = score
+
+    # Task 4: Cheap-first skip decision
+    skip_heavy = False
+    quality_floor = 0.0
+    if cheap_first_enabled and heavy_model_items and cheap_best_score is not None:
+        # Fast baseline probe of Random Forest on train data to determine quality floor
+        rf_baseline_probe_score = None
+        if "random_forest" in zoo:
+            try:
+                from sklearn.base import clone
+                rf_probe = clone(zoo["random_forest"])
+                if hasattr(rf_probe, "n_estimators"):
+                    rf_probe.set_params(n_estimators=min(25, getattr(rf_probe, "n_estimators", 100)))
+                probe_strat = "stratified_kfold" if task_type == "classification" else "kfold"
+                probe_cv = val_engine.create_cv_splitter(strategy=probe_strat, n_folds=2, random_state=cfg.random_seed)
+                probe_res = val_engine.cross_validate_model(
+                    rf_probe, fs_X_train_proc, y_train_arr, probe_cv, metrics_calc, task_type=task_type
+                )
+                rf_baseline_probe_score = float(probe_res.get("mean", {}).get(primary_metric, 0.0))
+            except Exception as exc:
+                logger.debug("RF baseline probe failed: %s", exc)
+
+        quality_floor = (
+            (rf_baseline_probe_score - cfg.quality_tolerance)
+            if rf_baseline_probe_score is not None
+            else (cheap_best_score - cfg.quality_tolerance)
+        )
+        # If cheap model is within cheap_first_margin of quality_floor, skip heavy models
+        if cheap_best_score >= (quality_floor - cheap_first_margin):
+            skip_heavy = True
+            logger.info(
+                "[Task 4 cheap-first] Cheap models best score=%.4f >= quality_floor (%.4f) - margin (%.4f). "
+                "Skipping %d heavy model(s) to save energy.",
+                cheap_best_score, quality_floor, cheap_first_margin, len(heavy_model_items),
+            )
+            print(
+                f"\n  [Task 4 cheap-first] Best cheap model {primary_metric}={cheap_best_score:.4f} "
+                f"meets quality floor ({quality_floor:.4f} - margin {cheap_first_margin:.4f}). "
+                f"Skipping {len(heavy_model_items)} heavy model(s) to avoid unnecessary compute."
+            )
+
+    # Phase 2: Evaluate heavy models (or record skipped)
+    for name, estimator in heavy_model_items:
+        if skip_heavy:
+            est_dur = 1.5
+            est_kwh = (10.0 * est_dur) / 3_600_000.0
+            skipped_models.append({
+                "name": name,
+                "reason": (
+                    f"cheap_first: cheap model already met quality floor "
+                    f"({cheap_best_score:.4f} >= {quality_floor:.4f} - {cheap_first_margin:.4f})"
+                ),
+                "estimated_energy_avoided_kwh": est_kwh,
+            })
+            print(
+                f"  [SKIP cheap-first] {name:<22} — cheap model already meets quality floor "
+                f"(score={cheap_best_score:.4f}). Estimated avoided energy: {est_kwh:.2e} kWh "
+                f"(10 W × assumed {est_dur:.1f} s; not measured)."
+            )
+            continue
+        entry = _train_and_eval_model(name, estimator)
+        model_results.append(entry)
+
+    results["cheap_first_skipped"] = skipped_models  # Task 4
 
     # ── Step 8: Hyperparameter Optimisation (CV on Train Split Only) ──────
     _print_banner("Step 8 · Hyperparameter Optimisation (Fair Trial Budget)")
     best_hpo_params: dict[str, dict[str, Any]] = {}
-    if HyperparameterOptimizer:
+    if cheap_first_enabled and skip_heavy:
+        print("  [Task 4 cheap-first] Cheap model met quality floor — skipping Optuna HPO to save energy.")
+    elif HyperparameterOptimizer:
         hpo = HyperparameterOptimizer()
         tunable = [n for n in zoo.keys() if n not in ("dummy", "linear_regression")]
-        # Use controlled tuning subset on large datasets (>=5000 rows) per Phase 5, then evaluate on full CV
-        X_hpo, y_hpo, hpo_cv = X_train_proc, y_train_arr, hpo_cv_splitter
-        if getattr(cfg, "adaptive_optimization", True) and len(X_train_proc) >= 5000 and groups_train is None:
+        # Use feature-selected data
+        X_hpo, y_hpo, hpo_cv = fs_X_train_proc, y_train_arr, hpo_cv_splitter
+
+        # Task 4: Reduce CV folds and Optuna trials using SizeAwareOptimizer
+        if SizeAwareOptimizer and getattr(cfg, "adaptive_optimization", True):
+            try:
+                s_opt = SizeAwareOptimizer()
+                prof = s_opt.assess_dataset_complexity(fs_X_train_proc, y_train_arr, task_type=task_type)
+                if prof.get("tier") in ("moderate", "heavy", "large_scale") or len(fs_X_train_proc) >= 5000:
+                    rec_strat = s_opt.recommend_strategy(fs_X_train_proc, y_train_arr, task_type=task_type)
+                    s_tuning = rec_strat.get("tuning_strategy", {})
+                    hpo_folds = min(hpo_cv.get_n_splits(), s_tuning.get("cv_folds", 3))
+                    hpo_cv = val_engine.create_cv_splitter(
+                        strategy="stratified_kfold" if task_type == "classification" else "kfold",
+                        n_folds=hpo_folds,
+                        random_state=cfg.random_seed,
+                    )
+                    print(f"  SizeAwareOptimizer ({prof.get('tier')} tier): using {hpo_folds}-fold CV for tuning.")
+            except Exception as exc:
+                logger.debug("SizeAwareOptimizer tuning adaptation skipped: %s", exc)
+
+        if getattr(cfg, "adaptive_optimization", True) and len(fs_X_train_proc) >= 5000 and groups_train is None:
             rng_sub = np.random.default_rng(cfg.random_seed)
-            sub_n = min(3000, len(X_train_proc))
-            sub_idx = rng_sub.choice(len(X_train_proc), size=sub_n, replace=False)
-            X_hpo = X_train_proc[sub_idx]
+            sub_n = min(3000, len(fs_X_train_proc))
+            sub_idx = rng_sub.choice(len(fs_X_train_proc), size=sub_n, replace=False)
+            X_hpo = fs_X_train_proc[sub_idx]
             y_hpo = y_train_arr[sub_idx]
             hpo_strat = "stratified_kfold" if task_type == "classification" else "kfold"
             hpo_cv = val_engine.create_cv_splitter(strategy=hpo_strat, n_folds=min(3, n_folds), random_state=cfg.random_seed)
-            print(f"  Size-aware HPO: using controlled tuning subset ({sub_n}/{len(X_train_proc)} rows, {min(3, n_folds)}-fold CV).")
+            print(f"  Size-aware HPO: using controlled tuning subset ({sub_n}/{len(fs_X_train_proc)} rows, {min(3, n_folds)}-fold CV).")
         per_model_trials = max(2, cfg.trial_budget // max(1, len(tunable)))
         print(f"  Allocating {per_model_trials} trials to each of {len(tunable)} tunable models.")
 
@@ -771,12 +1045,12 @@ def run_pipeline(
             if monitor:
                 monitor.start(f"cv_tuned_{name}")
             tuned_cv = val_engine.cross_validate_model(
-                tuned_est, X_train_proc, y_train_arr, cv_splitter, metrics_calc, task_type=task_type, groups=groups_train
+                tuned_est, fs_X_train_proc, y_train_arr, cv_splitter, metrics_calc, task_type=task_type, groups=groups_train
             )
             m_tuned = monitor.stop() if monitor else None
             tuned_energy_kwh = (m_tuned.energy_kwh or 0.0) if m_tuned else 0.0
             tuned_dur = m_tuned.duration_seconds if m_tuned else 0.0
-            tuned_co2 = calc.compute_co2(tuned_energy_kwh) if calc else tuned_energy_kwh * cfg.carbon_intensity_kg_per_kwh
+            tuned_co2 = calc.compute_co2(tuned_energy_kwh) if calc else tuned_energy_kwh * carbon_intensity
 
             tuned_name = f"{name}_tuned"
             tuned_means = tuned_cv.get("mean", {})
@@ -815,10 +1089,23 @@ def run_pipeline(
         results["statistics"] = stats_results
         print(f"  Pairwise comparisons: {stats_results.get('n_comparisons', 0)}")
 
-    baseline_name = "random_forest" if any(m["name"] == "random_forest" for m in model_results) else model_results[0]["name"]
-    baseline_entry = next((m for m in model_results if m["name"] == baseline_name), model_results[0])
-    baseline_score = float(baseline_entry.get("mean_score", 0.0))
-    quality_min = baseline_score - cfg.quality_tolerance
+    if any(m["name"] == "random_forest" for m in model_results):
+        baseline_name = "random_forest"
+        baseline_entry = next(m for m in model_results if m["name"] == "random_forest")
+        baseline_score = float(baseline_entry.get("mean_score", 0.0))
+        quality_min = baseline_score - cfg.quality_tolerance
+    elif rf_baseline_probe_score is not None:
+        baseline_name = "random_forest_probe"
+        baseline_entry = {"name": "random_forest_probe", "mean_score": rf_baseline_probe_score}
+        baseline_score = float(rf_baseline_probe_score)
+        quality_min = baseline_score - cfg.quality_tolerance
+    else:
+        # Avoid falling back to dummy classifier as quality baseline
+        non_dummy = [m for m in model_results if m["name"] != "dummy"]
+        baseline_entry = non_dummy[0] if non_dummy else model_results[0]
+        baseline_name = baseline_entry["name"]
+        baseline_score = float(baseline_entry.get("mean_score", 0.0))
+        quality_min = baseline_score - cfg.quality_tolerance
 
     if ParetoAnalyzer and model_results:
         pa = ParetoAnalyzer()
@@ -858,6 +1145,7 @@ def run_pipeline(
             energy_metric="training_energy_kwh",
             task_type=task_type,
             critical_class_recall_constraints=getattr(cfg, "critical_class_recall_constraints", None),
+            carbon_budget_kg=cfg.carbon_budget_kg,  # Task 3: enforce carbon budget
         )
         results["selection"] = selection
         rec_name = selection["recommended"]["name"]
@@ -881,14 +1169,14 @@ def run_pipeline(
 
     if monitor:
         monitor.start("final_training")
-    final_est.fit(X_train_proc, y_train_arr)
+    final_est.fit(fs_X_train_proc, y_train_arr)  # Task 2: use feature-selected train data
     m_final_train = monitor.stop() if monitor else None
     if m_final_train:
         _record_phase("final_training", m_final_train)
 
-    y_test_pred = final_est.predict(X_test_proc)
+    y_test_pred = final_est.predict(fs_X_test_proc)  # Task 2: use feature-selected test data
     if task_type == "classification":
-        y_test_proba = final_est.predict_proba(X_test_proc) if hasattr(final_est, "predict_proba") else None
+        y_test_proba = final_est.predict_proba(fs_X_test_proc) if hasattr(final_est, "predict_proba") else None
         test_metrics = metrics_calc.compute_classification_metrics(y_test_arr, y_test_pred, y_proba=y_test_proba)
     else:
         test_metrics = metrics_calc.compute_regression_metrics(y_test_arr, y_test_pred)
@@ -899,46 +1187,78 @@ def run_pipeline(
     infer_metrics: dict[str, Any] = {}
     if calc:
         infer_metrics = calc.compute_inference_emissions(
-            final_est, X_test_proc, n_predictions=1000, repetitions=cfg.measurement_repetitions
+            final_est, fs_X_test_proc, n_predictions=1000, repetitions=cfg.measurement_repetitions
         )
         results["inference_measurements"] = infer_metrics
+
+    # Identical benchmark boundary for every configuration: ingestion through
+    # holdout inference.  Artifact/report generation is deliberately outside.
+    scope_duration_seconds = time.perf_counter() - scope_started_at if scope_started_at is not None else 0.0
 
     # Carbon totals across session
     if monitor:
         session_sum = monitor.session_summary()
-        total_energy_kwh = sum(
-            (v.get("total_energy_kwh") or 0.0) for v in session_sum.values()
-        )
-        total_co2_kg = calc.compute_co2(total_energy_kwh) if calc else total_energy_kwh * cfg.carbon_intensity_kg_per_kwh
+        # total_pipeline is derived from the other entries; summing it with
+        # them was the historical double-counting error.
+        phase_rows = {k: v for k, v in session_sum.items() if k != "total_pipeline"}
+        results["phases"] = {
+            name: {
+                "phase_name": name,
+                "duration_seconds": row.get("total_duration_s", 0.0),
+                "energy_kwh": row.get("total_energy_kwh"),
+                "energy_joules": row.get("total_energy_joules"),
+                "co2_kg": row.get("total_co2_kg"),
+                "measurement_method": "phase_monitor",
+                "is_estimated": row.get("any_estimated", False),
+                "uncertainty_pct": row.get("max_uncertainty_pct"),
+            }
+            for name, row in phase_rows.items()
+        }
+        total_energy_kwh = sum((v.get("total_energy_kwh") or 0.0) for v in phase_rows.values())
+        total_co2_kg = calc.compute_co2(total_energy_kwh) if calc else total_energy_kwh * carbon_intensity
+        results["measurement_scope"] = {
+            "name": "ingestion_through_holdout_inference",
+            "start": "immediately_before_data_ingestion",
+            "stop": "immediately_after_holdout_inference",
+            "duration_seconds": scope_duration_seconds,
+            "energy_kwh": total_energy_kwh,
+            "co2_kg": total_co2_kg,
+            "measurement_method": "sum_of_non_overlapping_phase_tasks",
+            "is_estimated": any(row.get("any_estimated", False) for row in phase_rows.values()),
+            "uncertainty_pct": max((row.get("max_uncertainty_pct", 0.0) or 0.0) for row in phase_rows.values()) if phase_rows else None,
+        }
         results["carbon"] = {
             "total_energy_kwh": total_energy_kwh,
             "total_energy_joules": total_energy_kwh * 3_600_000.0,
             "total_co2_kg": total_co2_kg,
             "training_co2_kg": results["best_model"].get("training_co2_kg", 0.0),
             "inference_co2_kg": infer_metrics.get("co2_per_1k_predictions_kg") or 0.0,
-            "carbon_intensity_kg_per_kwh": cfg.carbon_intensity_kg_per_kwh,
+            "carbon_intensity_kg_per_kwh": carbon_intensity,
             "carbon_intensity_source": intensity_source,
             "session_summary": session_sum,
+            "measurement_scope": results.get("measurement_scope"),
         }
 
     # ── Step 11: Feature Selection & Ablation Analysis ────────────────────
     _print_banner("Step 11 · Feature Selection & Ablation Analysis")
-    if FeatureSelector:
+    if FeatureSelector and "feature_selection_premodel" not in results:
         fs = FeatureSelector()
         mi_res = fs.mutual_information_selection(
-            X_train_proc, y_train_arr, feature_names=feature_names, task_type=task_type
+            fs_X_train_proc, y_train_arr, feature_names=fs_feature_names, task_type=task_type
         )
         results["feature_selection"] = mi_res
         print(f"  Top MI features: {mi_res.get('ranking', [])[:5]}")
+    elif "feature_selection_premodel" in results:
+        results["feature_selection"] = results["feature_selection_premodel"]
 
     if AblationAnalyzer:
         try:
             ablation = AblationAnalyzer()
-            is_large_tr = len(X_train_proc) >= 5000
+            is_large_tr = len(fs_X_train_proc) >= 5000
             abl_res = ablation.run_ablation(
-                X_train_proc, y_train_arr, X_test_proc, y_test_arr,
+                fs_X_train_proc, y_train_arr, fs_X_test_proc, y_test_arr,
                 model_name=base_key, task_type=task_type, random_state=cfg.random_seed,
-                feature_names=feature_names,
+                feature_names=fs_feature_names,
                 include_leave_one_out=(not is_large_tr),
                 n_hpo_trials=(3 if is_large_tr else 10),
             )
@@ -953,7 +1273,8 @@ def run_pipeline(
         "model": final_est,
         "preprocessor": preprocessor,
         "feature_names": list(X.columns),
-        "processed_feature_names": feature_names,
+        "processed_feature_names": fs_feature_names,
+        "selected_feature_indices": selected_feature_indices,
         "label_encoder": label_encoder,
         "task_type": task_type,
     }
@@ -972,11 +1293,13 @@ def run_pipeline(
     if CarbonPassport:
         cp = CarbonPassport()
         known_lims = [
-            f"Grid carbon intensity ({cfg.carbon_intensity_kg_per_kwh} kg CO2e/kWh, {intensity_source}) is static.",
+            f"Grid carbon intensity ({carbon_intensity} kg CO2e/kWh, {intensity_source}) is configured.",
             "Sub-second CPU energy measurements carry ±50–100% uncertainty from background noise.",
         ]
         if any(w.get("severity") == "critical" for w in leakage_warnings):
             known_lims.append("Critical target leakage warning(s) were active during this run.")
+        if monitor and any(v.get("any_estimated", False) for v in monitor.session_summary().values()):
+            known_lims.append("Fallback estimate of 10 W per CPU core was utilized for unmeasured phases (CodeCarbon unavailable).")
 
         passport_doc = cp.generate(
             model_name=rec_name,
@@ -989,7 +1312,7 @@ def run_pipeline(
                 "training_energy_kwh": results["best_model"].get("training_energy_kwh", 0.0),
                 "training_co2_kg": results["best_model"].get("training_co2_kg", 0.0),
                 "is_estimated": True,
-                "carbon_intensity_kg_per_kwh": cfg.carbon_intensity_kg_per_kwh,
+                "carbon_intensity_kg_per_kwh": carbon_intensity,
                 "carbon_intensity_source": intensity_source,
             },
             inference_measurements={
@@ -1157,8 +1480,11 @@ def cmd_predict(cfg, args) -> None:
     if isinstance(artifact, dict) and "model" in artifact:
         preprocessor = artifact.get("preprocessor")
         feature_names = artifact.get("feature_names")
+        sel_idx = artifact.get("selected_feature_indices")
         X_df = df[feature_names] if feature_names else df
         X_in = preprocessor.transform(X_df) if preprocessor is not None else X_df
+        if sel_idx is not None:
+            X_in = X_in[:, sel_idx] if hasattr(X_in, "ndim") and X_in.ndim == 2 else X_in[sel_idx]
         raw_preds = artifact["model"].predict(X_in)
         le = artifact.get("label_encoder")
         preds = le.inverse_transform(raw_preds) if le is not None else raw_preds
@@ -1199,6 +1525,266 @@ def cmd_compare(cfg, args) -> None:
     print(f"  CO2 delta   (B - A): {co2_b - co2_a:+.6g} kg")
 
 
+def cmd_green_proof(cfg, args) -> None:
+    _print_banner("GREEN-PROOF BENCHMARK (Naive vs Green Pipeline)")
+    n_repeats = getattr(args, "n_repeats", None) or getattr(cfg, "green_proof_n_repeats", 3)
+    if n_repeats < 10:
+        raise ValueError("green-proof requires --n-repeats >= 10 for valid Wilcoxon reporting.")
+    print(f"  Comparing Naive vs Green pipeline across {n_repeats} repeated run(s)...\n")
+
+    # 1. Build Naive configuration:
+    # All features (no selection), full model zoo (cheap-first off, ES off), full HPO budget
+    naive_cfg = cfg.model_copy(update={
+        "feature_selection_enabled": False,
+        "early_stopping_enabled": False,
+        "cheap_first_enabled": False,
+        "trial_budget": max(cfg.trial_budget, 15),
+    })
+
+    # 2. Build Green configuration:
+    # All optimizations active (feature selection, early stopping, cheap-first, carbon budget)
+    green_cfg = cfg.model_copy(update={
+        "feature_selection_enabled": True,
+        "early_stopping_enabled": True,
+        "cheap_first_enabled": True,
+    })
+
+    naive_runs: list[dict[str, Any]] = []
+    green_runs: list[dict[str, Any]] = []
+
+    for rep in range(n_repeats):
+        print(f"\n{'='*70}")
+        print(f"  BENCHMARK REPEAT {rep + 1}/{n_repeats} — NAIVE PIPELINE")
+        print(f"{'='*70}")
+        n_res = run_pipeline(naive_cfg, benchmark_mode=False, force_retrain=True)
+        naive_runs.append(n_res)
+
+        print(f"\n{'='*70}")
+        print(f"  BENCHMARK REPEAT {rep + 1}/{n_repeats} — GREEN PIPELINE")
+        print(f"{'='*70}")
+        g_res = run_pipeline(green_cfg, benchmark_mode=False, force_retrain=True)
+        green_runs.append(g_res)
+
+    # 3. Extract and aggregate metrics
+    task_type = naive_runs[0].get("task_type", "classification") if naive_runs else "classification"
+    primary_metric = "macro_f1" if task_type == "classification" else "r2"
+
+    def _extract_metrics(runs: list[dict[str, Any]]) -> dict[str, list[float]]:
+        scores, kwhs, co2s, times, n_models = [], [], [], [], []
+        for r in runs:
+            test_m = r.get("holdout_test_metrics", {})
+            sc = test_m.get(primary_metric)
+            if sc is None:
+                sc = r.get("best_model", {}).get("mean_score", 0.0)
+            scores.append(float(sc or 0.0))
+
+            # Time, energy, and CO2 all use the same enclosing boundary.
+            scope = r.get("measurement_scope", {})
+            carb = r.get("carbon", {})
+            kwh = scope.get("energy_kwh", carb.get("total_energy_kwh", 0.0))
+            co2 = scope.get("co2_kg", carb.get("total_co2_kg", 0.0))
+            kwhs.append(float(kwh or 0.0))
+            co2s.append(float(co2 or 0.0))
+            times.append(float(scope.get("duration_seconds", 0.0) or 0.0))
+
+            n_models.append(len(r.get("models", [])))
+
+        return {
+            "score": scores,
+            "kwh": kwhs,
+            "co2_kg": co2s,
+            "time_s": times,
+            "n_models": n_models,
+        }
+
+    n_metrics = _extract_metrics(naive_runs)
+    g_metrics = _extract_metrics(green_runs)
+
+    def _phase_table(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Aggregate diagnostic phase measurements across benchmark repeats."""
+        by_phase: dict[str, dict[str, list[float]]] = {}
+        for run in runs:
+            for name, phase in run.get("phases", {}).items():
+                entry = by_phase.setdefault(name, {"time_s": [], "energy_kwh": [], "co2_kg": []})
+                for key, out_key in (("duration_seconds", "time_s"), ("energy_kwh", "energy_kwh"), ("co2_kg", "co2_kg")):
+                    value = phase.get(key)
+                    if value is not None:
+                        entry[out_key].append(float(value))
+        return [
+            {"phase": name, **{key: float(np.mean(values)) if values else 0.0 for key, values in vals.items()}}
+            for name, vals in sorted(by_phase.items())
+        ]
+
+    n_phase_table = _phase_table(naive_runs)
+    g_phase_table = _phase_table(green_runs)
+
+    def _stats(arr: list[float]) -> tuple[float, float]:
+        a = np.asarray(arr, dtype=float)
+        return float(np.mean(a)), float(np.std(a, ddof=1) if len(a) > 1 else 0.0)
+
+    n_score_mean, n_score_std = _stats(n_metrics["score"])
+    g_score_mean, g_score_std = _stats(g_metrics["score"])
+
+    n_kwh_mean, n_kwh_std = _stats(n_metrics["kwh"])
+    g_kwh_mean, g_kwh_std = _stats(g_metrics["kwh"])
+
+    n_co2_mean, n_co2_std = _stats(n_metrics["co2_kg"])
+    g_co2_mean, g_co2_std = _stats(g_metrics["co2_kg"])
+
+    n_time_mean, n_time_std = _stats(n_metrics["time_s"])
+    g_time_mean, g_time_std = _stats(g_metrics["time_s"])
+
+    n_models_mean, _ = _stats(n_metrics["n_models"])
+    g_models_mean, _ = _stats(g_metrics["n_models"])
+
+    kwh_savings_pct = ((n_kwh_mean - g_kwh_mean) / n_kwh_mean * 100.0) if n_kwh_mean > 0 else 0.0
+    co2_savings_pct = ((n_co2_mean - g_co2_mean) / n_co2_mean * 100.0) if n_co2_mean > 0 else 0.0
+    time_savings_pct = ((n_time_mean - g_time_mean) / n_time_mean * 100.0) if n_time_mean > 0 else 0.0
+    score_delta = g_score_mean - n_score_mean
+
+    # Paired Wilcoxon tests and bootstrap CIs for every claimed endpoint.
+    stat_sig_note = "N/A"
+    is_significant = False
+    endpoint_statistics: dict[str, Any] = {}
+    StatisticalAnalyzer = _import("carbon_automl.sustainability.statistical_analysis", "StatisticalAnalyzer")
+    if StatisticalAnalyzer:
+        sa = StatisticalAnalyzer()
+        for metric, n_values, g_values in (
+            ("accuracy", n_metrics["score"], g_metrics["score"]),
+            ("energy_kwh", n_metrics["kwh"], g_metrics["kwh"]),
+            ("co2_kg", n_metrics["co2_kg"], g_metrics["co2_kg"]),
+        ):
+            endpoint_statistics[metric] = {
+                "naive": sa.bootstrap_ci(n_values),
+                "green": sa.bootstrap_ci(g_values),
+                "wilcoxon": sa.wilcoxon_test(g_values, n_values),
+            }
+        energy_test = endpoint_statistics["energy_kwh"]["wilcoxon"] or {}
+        is_significant = bool(energy_test.get("significant", False))
+        p_value = energy_test.get("p_value")
+        stat_sig_note = (
+            f"Paired Wilcoxon energy test: p={p_value:.4g}; N={n_repeats}. "
+            + ("Statistically significant difference." if is_significant else "Not statistically significant.")
+        ) if p_value is not None else str(energy_test.get("interpretation", "Wilcoxon unavailable."))
+
+    # 4. Print results table
+    _print_banner("GREEN-PROOF BENCHMARK RESULTS")
+    print(f"  {'Metric':<25} {'Naive Pipeline (Mean ± Std)':<30} {'Green Pipeline (Mean ± Std)':<30} {'Delta / Savings':<20}")
+    print("  " + "-" * 105)
+    print(f"  {f'Test {primary_metric}':<25} {f'{n_score_mean:.4f} ± {n_score_std:.4f}':<30} {f'{g_score_mean:.4f} ± {g_score_std:.4f}':<30} {f'{score_delta:+.4f}':<20}")
+    print(f"  {'Total Energy (kWh)':<25} {f'{n_kwh_mean:.3e} ± {n_kwh_std:.3e}':<30} {f'{g_kwh_mean:.3e} ± {g_kwh_std:.3e}':<30} {f'{kwh_savings_pct:+.1f}%':<20}")
+    print(f"  {'Total CO2e (kg)':<25} {f'{n_co2_mean:.3e} ± {n_co2_std:.3e}':<30} {f'{g_co2_mean:.3e} ± {g_co2_std:.3e}':<30} {f'{co2_savings_pct:+.1f}%':<20}")
+    print(f"  {'Pipeline Time (s)':<25} {f'{n_time_mean:.2f} ± {n_time_std:.2f}':<30} {f'{g_time_mean:.2f} ± {g_time_std:.2f}':<30} {f'{time_savings_pct:+.1f}%':<20}")
+    print(f"  {'Models Evaluated':<25} {f'{n_models_mean:.1f}':<30} {f'{g_models_mean:.1f}':<30} {f'{g_models_mean - n_models_mean:+.1f} models':<20}")
+    print("  " + "-" * 105)
+    print(f"  Statistical Significance: {stat_sig_note}\n")
+
+    if kwh_savings_pct <= 0:
+        print("  [HONEST REPORTING] Green pipeline did NOT save energy in this configuration.")
+    else:
+        print(f"  [HONEST REPORTING] Green pipeline reduced energy by {kwh_savings_pct:.1f}% and CO2e by {co2_savings_pct:.1f}%.")
+
+    # 5. Output JSON and chart
+    out_dir = _resolve_path(cfg.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+    proof_data = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "n_repeats": n_repeats,
+        "primary_metric": primary_metric,
+        "measurement_scope": {
+            "name": "ingestion_through_holdout_inference",
+            "start": "immediately_before_data_ingestion",
+            "stop": "immediately_after_holdout_inference",
+            "phase_table_note": "Phase rows are diagnostic sub-measurements and may not sum to the enclosing measurement because of monitor overhead and nested timing.",
+        },
+        "naive": {
+            "test_score_mean": n_score_mean,
+            "test_score_std": n_score_std,
+            "energy_kwh_mean": n_kwh_mean,
+            "energy_kwh_std": n_kwh_std,
+            "co2_kg_mean": n_co2_mean,
+            "co2_kg_std": n_co2_std,
+            "time_seconds_mean": n_time_mean,
+            "time_seconds_std": n_time_std,
+            "models_evaluated_mean": n_models_mean,
+            "raw_runs": n_metrics,
+            "phase_table": n_phase_table,
+        },
+        "green": {
+            "test_score_mean": g_score_mean,
+            "test_score_std": g_score_std,
+            "energy_kwh_mean": g_kwh_mean,
+            "energy_kwh_std": g_kwh_std,
+            "co2_kg_mean": g_co2_mean,
+            "co2_kg_std": g_co2_std,
+            "time_seconds_mean": g_time_mean,
+            "time_seconds_std": g_time_std,
+            "models_evaluated_mean": g_models_mean,
+            "raw_runs": g_metrics,
+            "phase_table": g_phase_table,
+        },
+        "comparison": {
+            "score_delta": score_delta,
+            "kwh_savings_pct": kwh_savings_pct,
+            "co2_savings_pct": co2_savings_pct,
+            "time_savings_pct": time_savings_pct,
+            "statistical_significance_note": stat_sig_note,
+            "is_significant": is_significant,
+            "endpoint_statistics": endpoint_statistics,
+        },
+    }
+
+    json_path = out_dir / f"green_proof_{ts_tag}.json"
+    json_path.write_text(json.dumps(proof_data, indent=2), encoding="utf-8")
+    print(f"  Proof JSON saved -> {json_path}")
+
+    # Generate comparison chart
+    chart_path = out_dir / f"green_proof_{ts_tag}.png"
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+        axes[0].bar(["Naive", "Green"], [n_score_mean, g_score_mean], yerr=[n_score_std, g_score_std], color=["#94a3b8", "#10b981"], capsize=5)
+        axes[0].set_title(f"Test {primary_metric}")
+        axes[0].set_ylabel("Score")
+
+        axes[1].bar(["Naive", "Green"], [n_kwh_mean, g_kwh_mean], yerr=[n_kwh_std, g_kwh_std], color=["#f87171", "#10b981"], capsize=5)
+        axes[1].set_title("Energy (kWh)")
+        axes[1].set_ylabel("kWh")
+
+        axes[2].bar(["Naive", "Green"], [n_co2_mean, g_co2_mean], yerr=[n_co2_std, g_co2_std], color=["#f87171", "#10b981"], capsize=5)
+        axes[2].set_title("Emissions (kg CO2e)")
+        axes[2].set_ylabel("kg CO2e")
+
+        axes[3].bar(["Naive", "Green"], [n_time_mean, g_time_mean], yerr=[n_time_std, g_time_std], color=["#94a3b8", "#10b981"], capsize=5)
+        axes[3].set_title("Execution Time (s)")
+        axes[3].set_ylabel("Seconds")
+
+        plt.suptitle(f"Green AI Proof Benchmark (N={n_repeats} Repeats)", fontsize=14, y=1.02)
+        plt.tight_layout()
+        plt.savefig(chart_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        print(f"  Proof Chart saved -> {chart_path}")
+    except Exception as exc:
+        logger.warning("Could not generate proof chart: %s", exc)
+
+    # Generate HTML report containing Green-Proof section
+    HTMLReportGenerator = _import("carbon_automl.reporting.html_report", "HTMLReportGenerator")
+    if HTMLReportGenerator and green_runs:
+        try:
+            report_data = dict(green_runs[-1])
+            report_data["green_proof"] = proof_data
+            report_file = out_dir / f"green_proof_report_{ts_tag}.html"
+            HTMLReportGenerator().generate(report_data, str(report_file))
+            print(f"  Proof HTML Report saved -> {report_file}")
+        except Exception as exc:
+            logger.warning("Could not generate proof HTML report: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
@@ -1234,6 +1820,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ignore cached models and force retraining from scratch",
     )
     sub.add_parser("benchmark", help="Repeated-CV training for statistical comparison")
+
+    p_gp = sub.add_parser("green-proof", help="Naive vs Green pipeline comparison benchmark")
+    p_gp.add_argument(
+        "--n-repeats",
+        type=int,
+        default=None,
+        help="Number of repeated pipeline executions (default from config)",
+    )
 
     p_report = sub.add_parser("report", help="Generate HTML report from experiment results")
     p_report.add_argument("--experiment", "-e", required=True, help="Path to experiment JSON")
@@ -1276,6 +1870,7 @@ def main(argv: list[str] | None = None) -> None:
         None: cmd_train,
         "train": cmd_train,
         "benchmark": cmd_benchmark,
+        "green-proof": cmd_green_proof,
         "profile": cmd_profile,
         "report": cmd_report,
         "predict": cmd_predict,

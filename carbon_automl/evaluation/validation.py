@@ -102,10 +102,19 @@ class ValidationEngine:
         metrics_calculator: MetricsCalculator,
         task_type: str,
         groups=None,
+        early_stopping_rounds: int | None = None,
+        early_stopping_val_fraction: float = 0.15,
+        random_state: int = 42,
     ) -> dict[str, Any]:
         """Cross-validate a model; never touches a held-out test set.
 
         The model is cloned before each fold so no state leaks between folds.
+
+        Task 1 (early stopping): when *early_stopping_rounds* is set and the
+        model is LightGBM or XGBoost, a small validation split is carved from
+        the **fold's training partition only** (never the CV val fold or the
+        final holdout test set). The best iteration found is recorded in the
+        returned dict under ``early_stopping_best_iterations``.
 
         Parameters
         ----------
@@ -116,31 +125,66 @@ class ValidationEngine:
         metrics_calculator : MetricsCalculator
         task_type : str – "classification" or "regression"
         groups : array-like or None
+        early_stopping_rounds : int or None
+            If set (and model supports it), apply early stopping using a
+            ``early_stopping_val_fraction`` split of each fold's training data.
+        early_stopping_val_fraction : float
+            Fraction of fold training data to hold out for early stopping (default 0.15).
+        random_state : int
+            Seed for reproducibility of the early stopping val split.
 
         Returns
         -------
         dict with keys:
             fold_scores (list of dicts), mean (dict), std (dict),
-            confidence_intervals (dict of metric -> CI dict), n_folds.
+            confidence_intervals (dict of metric -> CI dict), n_folds,
+            early_stopping_best_iterations (list of int | None).
         """
         X = np.asarray(X)
         y = np.asarray(y)
 
         fold_metrics: list[dict] = []
+        early_stopping_best_iterations: list[int | None] = []
 
         split_kwargs: dict[str, Any] = {}
         if groups is not None:
             split_kwargs["groups"] = np.asarray(groups)
 
-        for train_idx, val_idx in cv_splitter.split(X, y, **split_kwargs):
+        for fold_idx, (train_idx, val_idx) in enumerate(cv_splitter.split(X, y, **split_kwargs)):
             X_tr, X_val = X[train_idx], X[val_idx]
             y_tr, y_val = y[train_idx], y[val_idx]
 
             fold_model = clone(model)
 
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                fold_model.fit(X_tr, y_tr)
+            # --- Task 1: early stopping for boosting models ----------------
+            best_iter: int | None = None
+            use_es = (
+                early_stopping_rounds is not None
+                and early_stopping_rounds > 0
+                and len(X_tr) >= 20
+            )
+            model_class = type(fold_model).__name__.lower()
+            is_lgbm = "lgbm" in model_class or "lightgbm" in model_class
+            is_xgb = "xgb" in model_class
+
+            if use_es and (is_lgbm or is_xgb):
+                best_iter = self._fit_with_early_stopping(
+                    fold_model,
+                    X_tr,
+                    y_tr,
+                    task_type=task_type,
+                    is_lgbm=is_lgbm,
+                    early_stopping_rounds=early_stopping_rounds,
+                    val_fraction=early_stopping_val_fraction,
+                    random_state=random_state + fold_idx,
+                )
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    fold_model.fit(X_tr, y_tr)
+
+            early_stopping_best_iterations.append(best_iter)
+            # ----------------------------------------------------------------
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -170,6 +214,7 @@ class ValidationEngine:
                 "std": {},
                 "confidence_intervals": {},
                 "n_folds": 0,
+                "early_stopping_best_iterations": [],
             }
 
         # Aggregate: collect scalar numeric metrics across all folds (skip bools/dicts/lists)
@@ -208,7 +253,83 @@ class ValidationEngine:
             "std": std_scores,
             "confidence_intervals": ci_dict,
             "n_folds": len(fold_metrics),
+            "early_stopping_best_iterations": early_stopping_best_iterations,
         }
+
+    # ------------------------------------------------------------------
+    # Task 1: Early-stopping fit helper
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fit_with_early_stopping(
+        model,
+        X_tr: np.ndarray,
+        y_tr: np.ndarray,
+        task_type: str,
+        is_lgbm: bool,
+        early_stopping_rounds: int,
+        val_fraction: float,
+        random_state: int,
+    ) -> int | None:
+        """Fit *model* with early stopping.
+
+        Carves a small val split from *X_tr / y_tr* (the fold's training
+        partition).  The CV validation fold and the global holdout test set
+        are NEVER used here.
+
+        Returns best_iteration (int) or None if early stopping did not apply.
+        """
+        try:
+            # Stratify for classification when possible
+            stratify = None
+            if task_type == "classification":
+                vals, cnts = np.unique(y_tr, return_counts=True)
+                if len(vals) >= 2 and int(cnts.min()) >= 2:
+                    stratify = y_tr
+
+            X_sub_tr, X_es_val, y_sub_tr, y_es_val = train_test_split(
+                X_tr,
+                y_tr,
+                test_size=val_fraction,
+                random_state=random_state,
+                stratify=stratify,
+            )
+
+            if is_lgbm:
+                import lightgbm as lgb
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model.fit(
+                        X_sub_tr,
+                        y_sub_tr,
+                        eval_set=[(X_es_val, y_es_val)],
+                        callbacks=[
+                            lgb.early_stopping(
+                                stopping_rounds=early_stopping_rounds,
+                                verbose=False,
+                            ),
+                            lgb.log_evaluation(period=-1),
+                        ],
+                    )
+                return int(getattr(model, "best_iteration_", model.n_estimators or 0))
+            else:
+                # XGBoost
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model.fit(
+                        X_sub_tr,
+                        y_sub_tr,
+                        eval_set=[(X_es_val, y_es_val)],
+                        early_stopping_rounds=early_stopping_rounds,
+                        verbose=False,
+                    )
+                return int(getattr(model, "best_iteration", model.n_estimators or 0))
+        except Exception:
+            # Early stopping failed; fall back to normal fit
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model.fit(X_tr, y_tr)
+            return None
 
     # ------------------------------------------------------------------
     # Nested CV

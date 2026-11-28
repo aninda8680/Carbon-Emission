@@ -1,5 +1,12 @@
 # Phase 1 - Organized Folder Structure
 
+> ⚠️ **LEGACY — Historical Reference Only**
+> This directory contains the original Phase 1 prototype code (Random Forest baseline and initial
+> LightGBM experiments). It is preserved strictly for historical audit and reference.
+> **All active production and research development is in root `main.py` and the `carbon_automl/` package.**
+> Do not modify this code. The legacy CEGI ratio (`Accuracy / CO₂`) used here has been deprecated and replaced
+> by Pareto-frontier multi-objective optimization, rigorous confidence intervals, and verifiable energy accounting in `carbon_automl`.
+
 ## 📁 Folder Organization
 
 ```

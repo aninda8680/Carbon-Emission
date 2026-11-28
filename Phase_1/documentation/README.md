@@ -1,5 +1,9 @@
 # Phase 1: Carbon Emission Reduction in ML Training
 
+> ⚠️ **LEGACY — Historical Reference Only**
+> This directory contains documentation for the original Phase 1 prototype.
+> All active development and current documentation reside in `carbon_automl/` and `CARBON_EMISSION_FINAL_REPORT.md`.
+
 ## Quick Start Guide
 
 ### Prerequisites
